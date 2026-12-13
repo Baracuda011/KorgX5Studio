@@ -46,7 +46,9 @@ The Mac preview needs its first real macOS build. The build script uses ad-hoc s
 
 ## Build artifacts on GitHub
 
-Push the repository to `main`, open **Actions**, select **Build desktop applications**, open the run, and download the artifacts once both jobs pass. Private repositories use the account's Actions allowance; macOS runner minutes may count at a higher rate. Workflow artifacts are not public releases.
+Every pull request and every push to `main` is built, except changes that only touch Markdown files. Open **Actions**, select **Build desktop applications**, open the run, and download the artifacts once both jobs pass. Artifacts are kept for 30 days and are not public releases.
+
+The workflow uses only standard GitHub-hosted runners, which are free for public repositories. Both builds use the exact Go version from the `toolchain` line in `go.mod`. Stay on Go 1.26 while the app supports macOS 12, because Go 1.27 requires macOS 13.
 
 ## Logs
 
