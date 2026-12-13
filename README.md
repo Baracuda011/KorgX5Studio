@@ -12,6 +12,13 @@ Offline conversion and bidirectional SysEx transfer for Korg X5D. Unofficial pro
 
 Back up the instrument before sending. Selected combinations may depend on programs or drums not included in the export. Transport completion is not proof that the instrument accepted the data. Verify memory locations after writing. Do not use factory reset commands to test communication.
 
+## Screenshots
+
+| | Main window | Bank review before export |
+| --- | --- | --- |
+| **Windows** | <img src="docs/images/windows-main.png" alt="Windows main window with bank conversion, MIDI port selection and transfer controls" width="400"> | <img src="docs/images/windows-review.png" alt="Windows review window listing the sounds of a bank with a checkbox for each one" width="400"> |
+| **macOS** (preview) | <img src="docs/images/macos-main.png" alt="macOS main window with bank conversion, MIDI port selection and transfer controls" width="400"> | <img src="docs/images/macos-review.png" alt="macOS review dialog listing the sounds of a bank with a checkbox for each one" width="400"> |
+
 ## Structure
 
 - `core.go`: shared production conversion, validation, message splitting and acknowledgement rules, extracted from the Windows v0.8 source.
