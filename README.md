@@ -84,7 +84,7 @@ The build script uses ad-hoc signing for testing only. For distribution to other
 
 ## Tests
 
-`go test -v ./...` uses locally generated synthetic bank data. To run real reference tests, set `KORG_REFERENCE_DIR` to a local directory containing `JAYB.X5`, `JayB_X5D.syx`, and `BOSNA.05R`. These files are **not** distributed in this repository. Synthetic tests do not establish hardware compatibility. Windows tests also send through the real Windows MIDI API, only to the software synthesizer built into Windows. They are skipped where it is missing. On macOS, `macos/capture_test.m` runs the app code against a virtual CoreMIDI instrument.
+`go test -v ./...` uses locally generated synthetic bank data. To run real reference tests, set `KORG_REFERENCE_DIR` to a local directory containing `JAYB.X5`, `JayB_X5D.syx`, and `BOSNA.05R`. These files are **not** distributed in this repository. Synthetic tests do not establish hardware compatibility. Windows tests also send through the real Windows MIDI API, only to the software synthesizer built into Windows. They are skipped where it cannot be opened, for example on the GitHub runner, so run them on a Windows computer with sound before a release. On macOS, `macos/capture_test.m` runs the app code against a virtual CoreMIDI instrument.
 
 ## Build artifacts on GitHub
 

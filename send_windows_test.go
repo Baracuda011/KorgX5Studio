@@ -52,6 +52,14 @@ func TestSendThroughWindowsMIDI(t *testing.T) {
 	if !found {
 		t.Skip("Microsoft GS Wavetable Synth is not available")
 	}
+	// Computers without a sound card, such as the GitHub runner, list the synthesizer but cannot open it.
+	probe, e := openMidi("midiOutOpen", port)
+	if e != nil {
+		t.Skip(e)
+	}
+	if e = midiCall("midiOutClose", probe); e != nil {
+		t.Fatal(e)
+	}
 	var messages [][]byte
 	total := 0
 	for _, size := range []int{8, 967, 3000} {

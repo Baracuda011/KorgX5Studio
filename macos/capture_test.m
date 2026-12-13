@@ -1,6 +1,6 @@
 // Runs the real app code against a virtual CoreMIDI instrument. No keyboard or cable is needed.
-// CoreMIDI silently drops data from a virtual source after a burst of roughly 80-100 KB, which is far faster than a
-// MIDI cable (3,125 bytes per second). Keep the total below that, or the test fails for reasons unrelated to the app.
+// CoreMIDI silently drops data from a virtual source after a large burst, which no MIDI cable can produce. Play therefore
+// sends at twice the speed of a cable (3,125 bytes per second).
 // Build and run from the repository root on macOS. The shared core must be at Contents/MacOS/korg-core next to the test:
 //   mkdir -p /tmp/korg/Contents/MacOS && go build -o /tmp/korg/Contents/MacOS/korg-core .
 //   clang -fobjc-arc -fblocks -framework Cocoa -framework CoreMIDI macos/capture_test.m -o /tmp/korg/capture_test && /tmp/korg/capture_test
@@ -40,6 +40,8 @@ static void Play(MIDIEndpointRef source, NSData *data) {
   NSUInteger n = MIN(chunk, data.length - at);
   packet = MIDIPacketListAdd(list, sizeof(storage), packet, mach_absolute_time(), n, (const Byte *)data.bytes + at);
   if (!packet || MIDIReceived(source, list)) { Check(NO, @"virtual source sends data"); return; }
+  // No wait after the last part: the caller must be able to stop while it is still on its way.
+  if (at + n < data.length) WaitFor(n / 6250.0, ^BOOL { return NO; });
  }
 }
 
@@ -119,7 +121,7 @@ int main(void) {
   WaitFor(3, ^BOOL { return !app.receiving; });
   Play(source, Message(300, 0x40));
   WaitFor(0.5, ^BOOL { return NO; });
-  Check([app.capture isEqualToData:single], @"data after the end of a capture is ignored");
+  Check([app.capture isEqualToData:single], [NSString stringWithFormat:@"data after the end of a capture is ignored: %lu bytes", (unsigned long)app.capture.length]);
 
   // A cable that loses bytes can leave a correctly framed message that is too short.
   app.captureUnsaved = NO;
@@ -127,7 +129,7 @@ int main(void) {
   Play(source, Message(960, 0x52));
   [app stopTransfer:nil];
   WaitFor(3, ^BOOL { return !app.receiving; });
-  Check(!app.captureBad && [app.captureProblems containsString:@"960 bytes instead of 967"], [NSString stringWithFormat:@"lost bytes are reported: %@", app.captureProblems]);
+  Check(!app.captureBad && [app.captureProblems containsString:@"960 bytes instead of 967"], [NSString stringWithFormat:@"lost bytes are reported: %lu bytes, %@", (unsigned long)app.capture.length, app.captureProblems]);
   app.captureUnsaved = NO;
 
   // An interruption without loss, in the middle of a message, must not damage a capture.
@@ -139,7 +141,7 @@ int main(void) {
    Play(source, [bank subdataWithRange:NSMakeRange(500, 467)]);
    [app stopTransfer:nil];
    WaitFor(3, ^BOOL { return !app.receiving; });
-   Check([app.capture isEqualToData:bank] && !app.captureBad && !app.captureProblems.length, [NSString stringWithFormat:@"receive with a %.1f s interruption keeps every byte", gaps[i]]);
+   Check([app.capture isEqualToData:bank] && !app.captureBad && !app.captureProblems.length, [NSString stringWithFormat:@"receive with a %.1f s interruption keeps every byte: %lu of 967", gaps[i], (unsigned long)app.capture.length]);
    app.captureUnsaved = NO;
   }
 
