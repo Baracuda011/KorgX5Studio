@@ -1,6 +1,6 @@
 # Korg X5 Studio
 
-Offline conversion and bidirectional SysEx transfer for Korg X5D. Unofficial project, not affiliated with Korg. Windows baseline: v0.8. macOS native frontend: development preview, pending macOS compilation and hardware validation.
+Offline conversion and bidirectional SysEx transfer for Korg X5D. Unofficial project, not affiliated with Korg. Windows baseline: v0.8. macOS native frontend: development preview, built in CI, pending hardware validation.
 
 ## Features
 
@@ -38,7 +38,7 @@ macOS with Apple Command Line Tools and Go:
 bash macos/build.sh
 ```
 
-The Mac preview needs its first real macOS build. The build script uses ad-hoc signing for testing only. For distribution to other users, add a Developer ID certificate and Apple notarization; do not disable Gatekeeper globally. Neither physical MIDI testing nor macOS GUI compilation was performed in the Linux preparation environment. The Go core was cross-compiled for both Mac architectures. A Mac running Audio MIDI Setup must see the connected interface.
+The build script uses ad-hoc signing for testing only. For distribution to other users, add a Developer ID certificate and Apple notarization; do not disable Gatekeeper globally. MIDI transfer from a Mac to a real instrument has not been tested yet. A Mac running Audio MIDI Setup must see the connected interface.
 
 ## Tests
 
@@ -59,7 +59,7 @@ Both platforms expose an Open log folder button. Logs stay local and may contain
 
 ## Known limitations
 
-The Windows v0.8 UI and hardware functionality were not retested here. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require compilation and physical testing. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
+The Windows v0.8 UI and hardware functionality were not retested here. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require testing on a real Mac and instrument. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
 
 ## License
 
