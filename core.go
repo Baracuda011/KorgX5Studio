@@ -393,3 +393,38 @@ func stepDelay(n, delta int) int {
 	}
 	return n
 }
+
+// Slow interface mode: some cheap USB-MIDI cables lose data when a long message arrives at once.
+// 48 MIDI bytes fill exactly one 64-byte USB packet. With the pause, the rate always stays below
+// the speed of a MIDI cable (3,125 bytes per second), so the interface never has to store a backlog.
+const slowPartBytes, slowPartPauseMS = 48, 25
+
+func messagePart(m []byte, offset int, slow bool) []byte {
+	if slow && len(m)-offset > slowPartBytes {
+		return m[offset : offset+slowPartBytes]
+	}
+	return m[offset:]
+}
+
+// checkDump compares complete bank dumps with their known size. A cable that loses bytes
+// can still produce a correctly framed message, which framing validation cannot detect.
+func checkDump(messages [][]byte) (found, problems []string) {
+	found, problems = []string{}, []string{}
+	for _, m := range messages {
+		if len(m) < 6 || m[1] != 0x42 || m[2] < 0x30 || m[2] > 0x3f || m[3] != 0x36 {
+			continue
+		}
+		for _, b := range banks {
+			if m[4] != b.code {
+				continue
+			}
+			want := 7 + len(pack7(make([]byte, b.end-b.start)))
+			if len(m) == want {
+				found = append(found, fmt.Sprintf("%s: complete, %d bytes", b.name, want))
+			} else {
+				problems = append(problems, fmt.Sprintf("%s: %d bytes instead of %d", b.name, len(m), want))
+			}
+		}
+	}
+	return found, problems
+}

@@ -44,12 +44,12 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          go build -trimpath -ldflags='-H windowsgui' -o dist/Korg-X5-Studio-v0.8.exe .
+          go build -trimpath -ldflags='-H windowsgui' -o dist/Korg-X5-Studio.exe .
       - name: Upload Windows build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Korg-X5-Studio-Windows-x64
-          path: dist/Korg-X5-Studio-v0.8.exe
+          path: dist/Korg-X5-Studio.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -68,9 +68,11 @@ jobs:
           cache: false
       - name: Run tests
         run: go test -count=1 -v ./...
-      - name: Test MIDI capture with a virtual instrument
+      - name: Test MIDI transfer with a virtual instrument
         timeout-minutes: 3
         run: |
+          mkdir -p "$RUNNER_TEMP/Contents/MacOS"
+          go build -o "$RUNNER_TEMP/Contents/MacOS/korg-core" .
           xcrun clang -fobjc-arc -fblocks -framework Cocoa -framework CoreMIDI macos/capture_test.m -o "$RUNNER_TEMP/capture_test"
           "$RUNNER_TEMP/capture_test"
       - name: Build universal macOS app

@@ -85,7 +85,8 @@ func runCore(args []string) (any, error) {
 		for i, msg := range m {
 			acks[i] = int(expectedAck(msg))
 		}
-		return map[string]any{"messages": m, "bytes": len(data), "ackCodes": acks}, nil
+		found, problems := checkDump(m)
+		return map[string]any{"messages": m, "bytes": len(data), "ackCodes": acks, "found": found, "problems": problems}, nil
 	default:
 		return nil, fmt.Errorf("unknown command")
 	}

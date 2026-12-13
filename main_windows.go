@@ -27,6 +27,8 @@ var previewActive bool
 var sources []string
 var lastConvertedSYX string
 
+const appVersion = "0.8.1"
+
 const (
 	idChoose  = 101
 	idConvert = 102
@@ -603,7 +605,7 @@ func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
 		setupMidiUI()
 		control("STATIC", "Activity / results", 0, 0, 18, 508, 630, 22, 0)
 		results = control("EDIT", "Select a conversion or MIDI transfer. Back up your instrument before sending.", wsTab|0x4|0x40|0x800|0x200000, 0x200, 18, 532, 642, 142, 0)
-		control("STATIC", "v0.8 | Windows 64-bit | Offline | Drop X5 / 05R files to review; Korg confirmation supported.", 0, 0, 18, 682, 655, 32, 0)
+		control("STATIC", "v"+appVersion+" | Windows 64-bit | Offline | Drop X5 / 05R files to review; Korg confirmation supported.", 0, 0, 18, 682, 655, 32, 0)
 		refreshPorts()
 		if diagFile == nil {
 			alert("Diagnostic log could not be opened: " + diagError)
@@ -657,7 +659,9 @@ func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
 		onInput(m, w, l)
 		return 0
 	case 0x3c9:
-		diag("MIDI callback %s handle=0x%X header=0x%X", callbackName(m), w, l)
+		if !quietPart() {
+			diag("MIDI callback %s handle=0x%X header=0x%X", callbackName(m), w, l)
+		}
 		onOutput(w, l)
 		return 0
 	case 0x113:
@@ -699,6 +703,28 @@ func main() {
 			diagFile.Close()
 		}
 	}()
+	h := createMainWindow()
+	if h == 0 {
+		return
+	}
+	u.NewProc("ShowWindow").Call(h, 5)
+	u.NewProc("UpdateWindow").Call(h)
+	var m message
+	for {
+		r, _, _ := u.NewProc("GetMessageW").Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(r) <= 0 {
+			break
+		}
+		handled, _, _ := u.NewProc("IsDialogMessageW").Call(h, uintptr(unsafe.Pointer(&m)))
+		if handled == 0 {
+			u.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&m)))
+			u.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&m)))
+		}
+	}
+}
+
+// createMainWindow builds the hidden main window with all controls. It returns 0 after showing an error.
+func createMainWindow() uintptr {
 	// Register the native up-down window class before constructing the UI.
 	icc := struct{ Size, Classes uint32 }{8, 0x11} // ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES
 	ok, _, _ := syscall.NewLazyDLL("comctl32.dll").NewProc("InitCommonControlsEx").Call(uintptr(unsafe.Pointer(&icc)))
@@ -716,28 +742,14 @@ func main() {
 	a, _, _ := u.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&wc)))
 	if a == 0 {
 		alert("Could not register application window.")
-		return
+		return 0
 	}
-	h, _, _ := create.Call(0, uintptr(unsafe.Pointer(name)), ptr("Korg X5 Studio v0.8"), 0x00ca0000, 0x80000000, 0x80000000, 700, 768, 0, 0, instance, 0)
+	h, _, _ := create.Call(0, uintptr(unsafe.Pointer(name)), ptr("Korg X5 Studio v"+appVersion), 0x00ca0000, 0x80000000, 0x80000000, 700, 768, 0, 0, instance, 0)
 	runtime.KeepAlive(name)
 	if h == 0 {
 		alert("Could not create application window.")
-		return
 	}
-	u.NewProc("ShowWindow").Call(h, 5)
-	u.NewProc("UpdateWindow").Call(h)
-	var m message
-	for {
-		r, _, _ := u.NewProc("GetMessageW").Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(r) <= 0 {
-			break
-		}
-		handled, _, _ := u.NewProc("IsDialogMessageW").Call(h, uintptr(unsafe.Pointer(&m)))
-		if handled == 0 {
-			u.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&m)))
-			u.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&m)))
-		}
-	}
+	return h
 }
 
 // A .syx file is a concatenation of complete SysEx messages. No implicit editing.
@@ -762,6 +774,10 @@ var capture []byte
 var captureBad, captureStopping, captureReady bool
 var outMessages [][]byte
 var outIndex, outBytes int
+var outOffset int // bytes of the current message already sent; only slow mode splits messages
+var slowMode bool
+var slowCheck uintptr
+var captureProblems string
 var outHeader uintptr
 var outStopping, outSubmitted bool
 var sendDelay time.Duration
@@ -810,8 +826,14 @@ func freeHeader(p uintptr) { nativeFree(hdr(p).Data); nativeFree(p) }
 func nativeData(p uintptr, n int) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(hdr(p).Data)), n)
 }
+
+// A slow transfer has hundreds of parts per bank. Only the first part of a message is logged in detail;
+// every log entry is flushed to disk, and errors are always logged.
+func quietPart() bool { return outOffset > 0 }
 func midiCall(name string, args ...uintptr) error {
-	diag("API begin %s args=%#x", name, args)
+	if !quietPart() {
+		diag("API begin %s args=%#x", name, args)
+	}
 	start := time.Now()
 	r, _, _ := mm.NewProc(name).Call(args...)
 	elapsed := time.Since(start)
@@ -820,7 +842,9 @@ func midiCall(name string, args ...uintptr) error {
 		diag("API end %s result=%d (0x%X) elapsed=%s error=%q", name, r, r, elapsed, errorText)
 		return fmt.Errorf("%s: Windows MIDI error %d (%s)", name, r, errorText)
 	}
-	diag("API end %s result=0 elapsed=%s", name, elapsed)
+	if !quietPart() {
+		diag("API end %s result=0 elapsed=%s", name, elapsed)
+	}
 	return nil
 }
 func openMidi(name string, id uintptr) (uintptr, error) {
@@ -837,6 +861,9 @@ func openMidi(name string, id uintptr) (uintptr, error) {
 	return h, nil
 }
 func headerCall(name string, h, p uintptr) error {
+	if quietPart() {
+		return midiCall(name, h, p, unsafe.Sizeof(midiHeader{}))
+	}
 	diag("Header before %s ptr=0x%X data=0x%X length=%d recorded=%d flags=0x%X size=%d", name, p, hdr(p).Data, hdr(p).Length, hdr(p).Recorded, hdr(p).Flags, unsafe.Sizeof(midiHeader{}))
 	e := midiCall(name, h, p, unsafe.Sizeof(midiHeader{}))
 	diag("Header after %s ptr=0x%X length=%d recorded=%d flags=0x%X", name, p, hdr(p).Length, hdr(p).Recorded, hdr(p).Flags)
@@ -872,6 +899,7 @@ func updateButtons() {
 	enable(delayBox, idle)
 	enable(delaySpin, idle && delaySpinReady)
 	enable(ackCheck, idle)
+	enable(slowCheck, idle)
 	enable(stopButton, busy() && !captureStopping && !outStopping)
 	enable(saveButton, !busy() && captureReady)
 }
@@ -891,6 +919,7 @@ func setupMidiUI() {
 	stopButton = control("BUTTON", "Stop transfer", wsTab, 0, 434, 360, 190, 33, idStop)
 	saveButton = control("BUTTON", "Save received SYX...", wsTab, 0, 26, 404, 190, 33, idSave)
 	control("BUTTON", "Open log folder", wsTab, 0, 230, 404, 190, 33, idOpenLog)
+	slowCheck = control("BUTTON", "Slow mode for cheap MIDI cables", wsTab|3, 0, 434, 408, 222, 24, 210)
 	ackCheck = control("BUTTON", "Require Korg processing confirmation (optional; both MIDI cables)", wsTab|3, 0, 26, 442, 620, 24, 209)
 	if defaultRequireConfirmation {
 		send.Call(ackCheck, 0xf1, 1, 0)
@@ -951,7 +980,9 @@ func selectedPort(box uintptr, ids []uintptr) (uintptr, bool) {
 }
 func setTimer(id, ms uintptr) {
 	r, _, e := u.NewProc("SetTimer").Call(mainwin, id, ms, 0)
-	diag("SetTimer id=%d ms=%d result=%d last_error=%v", id, ms, r, e)
+	if !quietPart() || r == 0 {
+		diag("SetTimer id=%d ms=%d result=%d last_error=%v", id, ms, r, e)
+	}
 }
 func killTimer(id uintptr) { u.NewProc("KillTimer").Call(mainwin, id) }
 func confirm(s string) bool {
@@ -1070,16 +1101,27 @@ func startSend() {
 			}
 		}
 	}
+	slow, _, _ := send.Call(slowCheck, 0xf0, 0, 0)
 	verifyNote := "Korg confirmation is OFF. Transfer proceeds after Windows completes each message and the configured delay. Instrument acceptance is NOT verified."
 	if verify {
 		verifyNote = "Korg confirmation is ON. Transfer stops on a missing or rejected expected reply."
 	}
+	if _, problems := checkDump(messages); len(problems) > 0 {
+		verifyNote = "WARNING: this file looks damaged or incomplete. " + strings.Join(problems, "; ") + ".\n\n" + verifyNote
+	}
 	if !confirm(fmt.Sprintf("Send %s (%d bytes, %d messages) to %s?\n\nThis may overwrite sounds and other settings on the selected MIDI device. Make a backup first. The file is sent unchanged, including its original MIDI channel and commands.\n\n%s", filepath.Base(paths[0]), len(raw), len(messages), selectedName(outBox), verifyNote)) {
 		return
 	}
+	beginSend(id, inputID, messages, filepath.Base(paths[0]), delayMS, verify, slow == 1)
+}
+
+// beginSend starts a transfer that the user has already confirmed.
+func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int, verify, slow bool) {
 	resetLog()
-	diag("Send confirmed: %d messages; strict Korg confirmation=%t", len(messages), verify)
+	diag("Send confirmed: %d messages; strict Korg confirmation=%t; slow mode=%t", len(messages), verify, slow)
+	total := 0
 	for i, m := range messages {
+		total += len(m)
 		diag("File message %d/%d %s", i+1, len(messages), messageSummary(m))
 	}
 	sendDelay = time.Duration(delayMS) * time.Millisecond
@@ -1106,8 +1148,13 @@ func startSend() {
 	outMessages = messages
 	outIndex = 0
 	outBytes = 0
+	outOffset = 0
+	slowMode = slow
 	outStopping = false
-	logLine("Sending %s: %d messages, %d bytes; pause %d ms.", filepath.Base(paths[0]), len(messages), len(raw), delayMS)
+	logLine("Sending %s: %d messages, %d bytes; pause %d ms.", name, len(messages), total, delayMS)
+	if slowMode {
+		logLine("Slow mode: %d-byte parts. A full bank file takes up to a minute.", slowPartBytes)
+	}
 	updateButtons()
 	sendNext()
 }
@@ -1125,22 +1172,29 @@ func sendNext() {
 		return
 	}
 	m := outMessages[outIndex]
-	if ackMode {
-		gate = processingGate{channel: m[2], expected: expectedAck(m)}
-		ackBytes = nil
+	if outOffset == 0 {
+		if ackMode {
+			gate = processingGate{channel: m[2], expected: expectedAck(m)}
+			ackBytes = nil
+		}
+		diag("Begin output message %d/%d %s", outIndex+1, len(outMessages), messageSummary(m))
 	}
-	diag("Begin output message %d/%d %s", outIndex+1, len(outMessages), messageSummary(m))
-	p := newHeader(len(m))
+	fail := finishOutput
+	if outOffset > 0 {
+		fail = stopOutput // ends the message that is already partly sent
+	}
+	part := messagePart(m, outOffset, slowMode)
+	p := newHeader(len(part))
 	if p == 0 {
 		logLine("Memory allocation failed.")
-		finishOutput()
+		fail()
 		return
 	}
-	copy(nativeData(p, len(m)), m)
+	copy(nativeData(p, len(part)), part)
 	if e := headerCall("midiOutPrepareHeader", hOut, p); e != nil {
 		freeHeader(p)
 		logLine("%v", e)
-		finishOutput()
+		fail()
 		return
 	}
 	outHeader = p
@@ -1151,18 +1205,21 @@ func sendNext() {
 		return
 	}
 	outSubmitted = true
-	diag("midiOutLongMsg accepted by API; waiting for MM_MOM_DONE; Korg confirmation enabled=%t", ackMode)
 	// Physical DIN MIDI runs at 3125 bytes/sec; generous deadline for slow drivers.
-	ms := uintptr(10000 + len(m)*2)
-	setTimer(10, ms)
-	logLine("Queued message %d/%d (%d bytes).", outIndex+1, len(outMessages), len(m))
+	setTimer(10, uintptr(10000+len(part)*2))
+	if outOffset == 0 {
+		diag("midiOutLongMsg accepted by API; waiting for MM_MOM_DONE; Korg confirmation enabled=%t", ackMode)
+		logLine("Queued message %d/%d (%d bytes).", outIndex+1, len(outMessages), len(m))
+	}
 }
 func onOutput(h, p uintptr) {
 	if hOut == 0 || h != hOut || p != outHeader || p == 0 {
 		diag("Ignoring unmatched output callback: expected handle=0x%X header=0x%X", hOut, outHeader)
 		return
 	}
-	diag("Output done message=%d flags=0x%X length=%d", outIndex+1, hdr(p).Flags, hdr(p).Length)
+	if !quietPart() {
+		diag("Output done message=%d flags=0x%X length=%d", outIndex+1, hdr(p).Flags, hdr(p).Length)
+	}
 	killTimer(10)
 	if e := headerCall("midiOutUnprepareHeader", hOut, p); e != nil {
 		lockTransfer(e)
@@ -1174,7 +1231,18 @@ func onOutput(h, p uintptr) {
 		finishOutput()
 		return
 	}
-	outBytes += len(outMessages[outIndex])
+	m := outMessages[outIndex]
+	before := outOffset
+	outOffset += len(messagePart(m, outOffset, slowMode))
+	if outOffset < len(m) {
+		if q := len(m) / 4; len(m) > 4000 && outOffset/q > before/q {
+			logLine("Message %d/%d: %d%%", outIndex+1, len(outMessages), outOffset/q*25)
+		}
+		setTimer(11, slowPartPauseMS)
+		return
+	}
+	outOffset = 0
+	outBytes += len(m)
 	diag("Completed driver buffer %d; cumulative bytes=%d", outIndex+1, outBytes)
 	if requiresInstrumentReply(ackMode, gate.expected) {
 		gate.driverDone = true
@@ -1268,9 +1336,18 @@ func stopOutput() {
 	logLine("Transfer stopped or failed. Partial data may already have reached the instrument.")
 	updateButtons()
 	if outHeader == 0 {
+		// Between two parts of a message: reset ends it, so the instrument does not wait for the rest.
+		if outOffset > 0 {
+			outOffset = 0
+			if e := midiCall("midiOutReset", hOut); e != nil {
+				lockTransfer(e)
+				return
+			}
+		}
 		finishOutput()
 		return
 	}
+	outOffset = 0
 	if e := midiCall("midiOutReset", hOut); e != nil {
 		lockTransfer(e)
 		return
@@ -1298,6 +1375,7 @@ func finishOutput() {
 	}
 	hOut = 0
 	outMessages = nil
+	outOffset = 0
 	outStopping = false
 	gate = processingGate{}
 	if ackMode {
@@ -1331,6 +1409,7 @@ func startReceive() {
 	}
 	hIn = h
 	capture = nil
+	captureProblems = ""
 	captureBad = false
 	captureStopping = false
 	captureReady = false
@@ -1489,6 +1568,14 @@ func finishInputIfReady() {
 			captureReady = true
 			logLine("Capture ready: %d complete SysEx messages, %d bytes. Click Save received SYX.", len(messages), len(capture))
 			logLine("Framing verified; completeness of the instrument's entire memory is not guaranteed.")
+			found, problems := checkDump(messages)
+			for _, line := range found {
+				logLine("%s", line)
+			}
+			for _, line := range problems {
+				logLine("WARNING: %s. Data was lost; receive it again.", line)
+			}
+			captureProblems = strings.Join(problems, "; ")
 		}
 	}
 	updateButtons()
@@ -1502,7 +1589,9 @@ func stopTransfer() {
 	}
 }
 func onTimer(id uintptr) {
-	diag("Timer fired id=%d", id)
+	if !quietPart() || id != 11 {
+		diag("Timer fired id=%d", id)
+	}
 	switch id {
 	case 10:
 		killTimer(10)
@@ -1540,6 +1629,9 @@ func saveCapture() {
 	}
 	if _, e := splitSysEx(capture); e != nil {
 		alert(e.Error())
+		return
+	}
+	if captureProblems != "" && !confirm("This capture is damaged or incomplete: "+captureProblems+". It is not a safe backup. Save it anyway?") {
 		return
 	}
 	buf := make([]uint16, 32768)
@@ -1605,7 +1697,7 @@ func initDiag() {
 		return
 	}
 	diagFile = f
-	diag("Korg X5 Studio v0.8 | %s/%s | %s | pid=%d | MIDIHDR size=%d", runtime.GOOS, runtime.GOARCH, runtime.Version(), os.Getpid(), unsafe.Sizeof(midiHeader{}))
+	diag("Korg X5 Studio v%s | %s/%s | %s | pid=%d | MIDIHDR size=%d", appVersion, runtime.GOOS, runtime.GOARCH, runtime.Version(), os.Getpid(), unsafe.Sizeof(midiHeader{}))
 	var ver struct {
 		Size, Major, Minor, Build, Platform uint32
 		CSD                                 [128]uint16
