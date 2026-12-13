@@ -14,12 +14,16 @@ xcrun lipo -create "$work/core-arm64" "$work/core-amd64" -output "$app/Contents/
 xcrun clang -arch arm64 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -fblocks -O2 -framework Cocoa -framework CoreMIDI macos/Studio.m -o "$app/Contents/MacOS/KorgX5Studio"
 cp macos/Info.plist "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
+# The GPL text ships with the app. Copy it before signing so the signature covers it.
+mkdir -p "$app/Contents/Resources"
+cp LICENSE "$app/Contents/Resources/LICENSE"
 # Ad-hoc signature for local testing, not Developer ID signing/notarization.
 codesign --force --sign - "$app/Contents/MacOS/korg-core"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
-xcrun lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/KorgX5Studio"
-xcrun lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/korg-core"
+# The input file must come first: -verify_arch treats everything after it as architectures.
+xcrun lipo "$app/Contents/MacOS/KorgX5Studio" -verify_arch arm64 x86_64
+xcrun lipo "$app/Contents/MacOS/korg-core" -verify_arch arm64 x86_64
 "$app/Contents/MacOS/korg-core" inspect /nonexistent.x5 | grep -q '"error"'
 # ditto preserves the .app layout and executable permissions.
 ditto -c -k --sequesterRsrc --keepParent "$app" dist/Korg-X5-Studio-macOS-universal-preview.zip
