@@ -68,6 +68,11 @@ jobs:
           cache: false
       - name: Run tests
         run: go test -count=1 -v ./...
+      - name: Test MIDI capture with a virtual instrument
+        timeout-minutes: 3
+        run: |
+          xcrun clang -fobjc-arc -fblocks -framework Cocoa -framework CoreMIDI macos/capture_test.m -o "$RUNNER_TEMP/capture_test"
+          "$RUNNER_TEMP/capture_test"
       - name: Build universal macOS app
         run: bash macos/build.sh
       - name: Launch the packaged app
