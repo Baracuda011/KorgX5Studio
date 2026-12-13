@@ -2,6 +2,29 @@
 
 Offline conversion and bidirectional SysEx transfer for Korg X5D. Unofficial project, not affiliated with Korg. Windows baseline: v0.8. macOS native frontend: development preview, built in CI, pending hardware validation.
 
+## Download and install
+
+| System | Download |
+| --- | --- |
+| Windows 10 or 11, 64-bit | [Korg-X5-Studio-Windows.zip](https://github.com/Baracuda011/KorgX5Studio/releases/latest/download/Korg-X5-Studio-Windows.zip) |
+| macOS 12 or newer, Intel and Apple Silicon (preview) | [Korg-X5-Studio-macOS.zip](https://github.com/Baracuda011/KorgX5Studio/releases/latest/download/Korg-X5-Studio-macOS.zip) |
+
+The apps are not signed with a paid certificate yet, so the system shows a warning the first time you open them. Download only from this page.
+
+**Windows**
+
+1. Right-click the ZIP, choose **Extract All**, and open the extracted folder.
+2. Open `Korg-X5-Studio.exe`. There is no installer.
+3. If you see "Windows protected your PC", choose **More info**, then **Run anyway**.
+
+**macOS**
+
+1. Open the ZIP and move **Korg X5 Studio** to the **Applications** folder.
+2. Open the app. macOS blocks it the first time; close the message.
+3. Go to **System Settings > Privacy & Security** (**System Preferences > Security & Privacy** on macOS 12), choose **Open Anyway**, and confirm.
+
+Back up your keyboard before you send anything to it.
+
 ## Features
 
 - Legacy `.X5` and `.05R` 30,891-byte bank layout, 100 programs, 100 combinations, two drum kits together.
