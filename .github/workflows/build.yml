@@ -70,6 +70,16 @@ jobs:
         run: go test -count=1 -v ./...
       - name: Build universal macOS app
         run: bash macos/build.sh
+      - name: Launch the packaged app
+        # Start-up check only: no MIDI device is connected to the runner.
+        run: |
+          ditto -x -k dist/Korg-X5-Studio-macOS-universal-preview.zip "$RUNNER_TEMP/app"
+          "$RUNNER_TEMP/app/Korg X5 Studio.app/Contents/MacOS/KorgX5Studio" &
+          pid=$!
+          sleep 5
+          cat "$HOME"/Library/Logs/KorgX5Studio/*.log
+          kill -0 "$pid"
+          kill "$pid"
       - name: Upload macOS build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
