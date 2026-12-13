@@ -33,7 +33,7 @@
 @property(nonatomic, strong) NSArray<NSData *> *messages;
 @property(nonatomic, strong) NSArray<NSNumber *> *ackCodes;
 @property NSUInteger index,generation,sendPause,confirmed;
-@property BOOL sending,receiving,stopping,inFlight,requireAck,driverDone,accepted,captureBad,captureUnsaved;
+@property BOOL sending,receiving,stopping,inFlight,requireAck,driverDone,accepted,captureBad,captureUnsaved,captureStopping;
 @property UInt8 expected,ackChannel;
 @property(nonatomic, strong) NSMutableData *partial,*capture;
 - (void)sent:(NSUInteger)generation remaining:(UInt32)remaining;
@@ -45,6 +45,7 @@
 - (void)finish:(NSString *)message;
 - (void)advance;
 - (void)handleAck:(NSData *)message;
+- (void)finishCapture;
 @end
 
 // Request memory must remain valid until CoreMIDI's completion callback.
@@ -133,7 +134,7 @@ static NSString *Digest(NSData *data){unsigned char h[CC_SHA256_DIGEST_LENGTH];C
 - (void)selectAllReview:(NSButton *)sender {for(NSView *v in sender.superview.subviews)if([v isKindOfClass:NSScrollView.class])for(NSView *item in ((NSScrollView *)v).documentView.subviews)if([item isKindOfClass:NSButton.class])((NSButton *)item).state=[sender.identifier isEqualToString:@"all"]?NSControlStateValueOn:NSControlStateValueOff;}
 - (NSString *)name:(MIDIEndpointRef)e {CFStringRef name=NULL;OSStatus r=MIDIObjectGetStringProperty(e,kMIDIPropertyDisplayName,&name);if(r||!name)return [NSString stringWithFormat:@"Endpoint %u",e];return CFBridgingRelease(name);}
 - (void)refreshPorts:(id)s {if(self.sending||self.receiving)return;NSMutableArray *in=[NSMutableArray array],*out=[NSMutableArray array];[self.inputs removeAllItems];[self.outputs removeAllItems];for(ItemCount i=0;i<MIDIGetNumberOfSources();i++){MIDIEndpointRef e=MIDIGetSource(i);if(e){[in addObject:@(e)];[self.inputs addItemWithTitle:[NSString stringWithFormat:@"%@ [%lu]",[self name:e],(unsigned long)i]];}}for(ItemCount i=0;i<MIDIGetNumberOfDestinations();i++){MIDIEndpointRef e=MIDIGetDestination(i);if(e){[out addObject:@(e)];[self.outputs addItemWithTitle:[NSString stringWithFormat:@"%@ [%lu]",[self name:e],(unsigned long)i]];}}self.sources=in;self.destinations=out;[self log:[NSString stringWithFormat:@"MIDI sources=%@ destinations=%@",self.inputs.itemTitles,self.outputs.itemTitles]];[self update];}
-- (void)update {BOOL idle=!self.sending&&!self.receiving;self.choose.enabled=idle;self.refresh.enabled=idle;self.inputs.enabled=idle;self.outputs.enabled=idle;self.delay.enabled=idle;self.stepper.enabled=idle;self.strict.enabled=idle;self.send.enabled=idle&&self.destinations.count>0&&self.client;self.receive.enabled=idle&&self.sources.count>0&&self.client;self.stop.enabled=!idle;self.save.enabled=idle&&!self.captureBad&&self.capture.length>0;}
+- (void)update {BOOL idle=!self.sending&&!self.receiving;self.choose.enabled=idle;self.refresh.enabled=idle;self.inputs.enabled=idle;self.outputs.enabled=idle;self.delay.enabled=idle;self.stepper.enabled=idle;self.strict.enabled=idle;self.send.enabled=idle&&self.destinations.count>0&&self.client;self.receive.enabled=idle&&self.sources.count>0&&self.client;self.stop.enabled=!idle&&!self.captureStopping;self.save.enabled=idle&&!self.captureBad&&self.capture.length>0;}
 - (BOOL)connectInput {if(self.inputs.indexOfSelectedItem<0||self.inputs.indexOfSelectedItem>=self.sources.count)return NO;MIDIEndpointRef src=self.sources[self.inputs.indexOfSelectedItem].unsignedIntValue;MIDIPortRef port=0;__weak Studio *weakSelf=self;NSUInteger generation=self.generation;
  OSStatus r=MIDIInputPortCreateWithBlock(self.client,CFSTR("Korg input"),&port,^(const MIDIPacketList *list,void *ref){NSMutableData *bytes=[NSMutableData data];const MIDIPacket *packet=&list->packet[0];for(UInt32 i=0;i<list->numPackets;i++){[bytes appendBytes:packet->data length:packet->length];packet=MIDIPacketNext(packet);}dispatch_async(dispatch_get_main_queue(),^{Studio *s=weakSelf;if(s&&s.generation==generation)[s inputBytes:bytes];});});
  if(!r)r=MIDIPortConnectSource(port,src,NULL);if(r){if(port)MIDIPortDispose(port);[self log:[NSString stringWithFormat:@"CoreMIDI input open failed: %d",(int)r]];return NO;}self.inputPort=port;self.inputSource=src;return YES;}
@@ -157,7 +158,26 @@ static NSString *Digest(NSData *data){unsigned char h[CC_SHA256_DIGEST_LENGTH];C
 - (void)handleAck:(NSData *)m {const UInt8 *b=m.bytes;if(!self.expected||m.length!=6||b[0]!=0xf0||b[1]!=0x42||b[2]!=self.ackChannel||b[3]!=0x36||b[5]!=0xf7)return;if(b[4]==0x24||b[4]==0x26||b[4]==0x22){self.stopping=YES;[self log:[NSString stringWithFormat:@"Korg error %02X",b[4]]];if(!self.inFlight)[self finish:@"Korg rejected a message."];return;}if(b[4]==self.expected&&!self.accepted){self.accepted=YES;self.confirmed++;[self log:@"Korg processing confirmed."];if(self.driverDone)[self advance];}}
 - (void)advance {self.index++;NSUInteger generation=self.generation;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)self.sendPause*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(self.sending&&self.generation==generation)[self sendNext];});}
 - (void)finish:(NSString *)message {if(self.inFlight){self.stopping=YES;return;}self.sending=NO;self.stopping=NO;self.generation++;[self disconnect];[self log:message];[self update];}
-- (void)stopTransfer:(id)s {if(self.receiving){self.receiving=NO;self.generation++;[self disconnect];if(self.partial.length)self.captureBad=YES;self.captureUnsaved=!self.captureBad&&self.capture.length>0;[self log:self.captureBad?@"Capture incomplete or malformed; cannot save.":@"Capture stopped. Verify the backup before writing."];[self update];}else if(self.sending){self.stopping=YES;[self log:@"Stopping after in-flight message; no further messages will be sent."];if(!self.inFlight)[self finish:@"Transfer stopped; partial data may have reached instrument."];}}
+// Received data reaches inputBytes: through CoreMIDI and then the main queue, so the last bytes can still be
+// on their way when Stop is clicked. Keep listening briefly, disconnect, and let the queued data in before finishing.
+- (void)stopCapture {
+ if(self.captureStopping)return;
+ self.captureStopping=YES;[self log:@"Stopping capture..."];[self update];
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+  [self disconnect];
+  dispatch_async(dispatch_get_main_queue(),^{[self finishCapture];});
+ });
+}
+- (void)finishCapture {
+ self.receiving=NO;self.captureStopping=NO;self.generation++;
+ if(self.partial.length)self.captureBad=YES;
+ self.captureUnsaved=!self.captureBad&&self.capture.length>0;
+ if(self.captureBad)[self log:@"Capture incomplete or malformed; cannot save."];
+ else if(!self.capture.length)[self log:@"Capture stopped. No SysEx data was received."];
+ else [self log:[NSString stringWithFormat:@"Capture stopped: %lu bytes. Verify the backup before writing.",(unsigned long)self.capture.length]];
+ [self update];
+}
+- (void)stopTransfer:(id)s {if(self.receiving){[self stopCapture];}else if(self.sending){self.stopping=YES;[self log:@"Stopping after in-flight message; no further messages will be sent."];if(!self.inFlight)[self finish:@"Transfer stopped; partial data may have reached instrument."];}}
 @end
 static void Finished(MIDISysexSendRequest *r){SendContext *c=r->completionRefCon;Studio *owner=CFBridgingRelease(c->owner);NSUInteger gen=c->generation;UInt32 remaining=r->bytesToSend;free(c->bytes);free(c);dispatch_async(dispatch_get_main_queue(),^{[owner sent:gen remaining:remaining];});}
 int main(int argc,const char *argv[]){@autoreleasepool{NSApplication *app=[NSApplication sharedApplication];Studio *studio=[Studio new];app.delegate=studio;[app setActivationPolicy:NSApplicationActivationPolicyRegular];[app run];}return 0;}
