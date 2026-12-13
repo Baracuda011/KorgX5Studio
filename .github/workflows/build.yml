@@ -1,45 +1,89 @@
 name: Build desktop applications
+
+# Standard GitHub-hosted runners only: they are free for public repositories.
+# Do not switch to -large / -xlarge labels, those are always billed.
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md']
   pull_request:
     branches: [main]
+    paths-ignore: ['**.md']
   workflow_dispatch:
+
 permissions:
   contents: read
+
+# A newer push to the same pull request replaces the running build. Builds of main always finish.
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to full commit SHAs. Go is pinned by the toolchain line in go.mod.
+# No build cache: there are no external modules and release files must come from a clean build.
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
-      - run: go test -v ./...
-      - shell: pwsh
+      - name: Run tests
+        run: go test -count=1 -v ./...
+      - name: Build Windows executable
+        shell: pwsh
+        env:
+          GOARCH: amd64
+          CGO_ENABLED: '0'
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          $env:GOARCH='amd64'
-          $env:CGO_ENABLED='0'
           go build -trimpath -ldflags='-H windowsgui' -o dist/Korg-X5-Studio-v0.8.exe .
-      - uses: actions/upload-artifact@v4
+      - name: Upload Windows build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Korg-X5-Studio-Windows-x64
           path: dist/Korg-X5-Studio-v0.8.exe
           if-no-files-found: error
+          retention-days: 30
+
   macos:
-    runs-on: macos-15
+    runs-on: macos-26
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
-      - run: go test -v ./...
-      - run: bash macos/build.sh
-      - uses: actions/upload-artifact@v4
+      - name: Run tests
+        run: go test -count=1 -v ./...
+      - name: Build universal macOS app
+        run: bash macos/build.sh
+      - name: Launch the packaged app
+        # Start-up check only: no MIDI device is connected to the runner.
+        run: |
+          ditto -x -k dist/Korg-X5-Studio-macOS-universal-preview.zip "$RUNNER_TEMP/app"
+          "$RUNNER_TEMP/app/Korg X5 Studio.app/Contents/MacOS/KorgX5Studio" &
+          pid=$!
+          sleep 5
+          cat "$HOME"/Library/Logs/KorgX5Studio/*.log
+          kill -0 "$pid"
+          kill "$pid"
+      - name: Upload macOS build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Korg-X5-Studio-macOS-universal-preview
           path: dist/Korg-X5-Studio-macOS-universal-preview.zip
           if-no-files-found: error
+          retention-days: 30
