@@ -57,4 +57,14 @@ Both platforms expose an Open log folder button. Logs stay local and may contain
 
 ## Known limitations
 
-The Windows v0.8 UI and hardware functionality were not retested here. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require compilation and physical testing. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included. Source visibility and license are left to the owner; no public license is assigned automatically.
+The Windows v0.8 UI and hardware functionality were not retested here. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require compilation and physical testing. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
+
+## License
+
+Copyright (C) 2026 Baracuda011
+
+Korg X5 Studio is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE) for the full text.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. It writes to instrument memory, so always back up your instrument first.
+
+The license covers this program only, not sound banks converted or transferred with it. Korg is a trademark of its respective owner and is used here only to identify compatible instruments.
