@@ -1,0 +1,60 @@
+# Korg X5 Studio
+
+Offline conversion and bidirectional SysEx transfer for Korg X5D. Unofficial project, not affiliated with Korg. Windows baseline: v0.8. macOS native frontend: development preview, pending macOS compilation and hardware validation.
+
+## Features
+
+- Legacy `.X5` and `.05R` 30,891-byte bank layout, 100 programs, 100 combinations, two drum kits together.
+- Review and select individual sounds, keep original memory slots. Full-bank output retains the tested reference bytes.
+- Batch conversion and drag-and-drop; save alongside each source, never overwrite existing files.
+- SysEx send/receive, adjustable transfer delay (10–60,000 ms, step 10), optional Korg acknowledgements disabled by default, persistent diagnostics.
+- No internet or cloud service required at runtime. Global and Multi settings excluded from legacy conversion. Arbitrary compatible `.syx` files may contain other settings.
+
+Back up the instrument before sending. Selected combinations may depend on programs or drums not included in the export. Transport completion is not proof that the instrument accepted the data. Verify memory locations after writing. Do not use factory reset commands to test communication.
+
+## Structure
+
+- `core.go`: shared production conversion, validation, message splitting and acknowledgement rules, extracted from the Windows v0.8 source.
+- `main_windows.go`: original Win32/WinMM frontend and transfer handling.
+- `main_other.go`: JSON bridge for the shared Go core on macOS (also usable as a CLI on Linux).
+- `macos/Studio.m`: native AppKit/CoreMIDI frontend. Uses the Go helper locally, not a web server. The legacy MIDI 1.0 byte-stream CoreMIDI API is intentional for this instrument.
+- `macos/build.sh`: produces one universal Intel / Apple Silicon `.app` in a ZIP; macOS 12 or newer target.
+- `.github/workflows/build.yml`: separate Windows and macOS build jobs with tests and downloadable artifacts.
+
+## Build
+
+Requires Go 1.23 or newer. No external Go dependencies.
+
+Windows PowerShell:
+
+```powershell
+go test -v ./...
+go build -trimpath -ldflags='-H windowsgui' -o Korg-X5-Studio.exe .
+```
+
+macOS with Apple Command Line Tools and Go:
+
+```sh
+bash macos/build.sh
+```
+
+The Mac preview needs its first real macOS build. The build script uses ad-hoc signing for testing only. For distribution to other users, add a Developer ID certificate and Apple notarization; do not disable Gatekeeper globally. Neither physical MIDI testing nor macOS GUI compilation was performed in the Linux preparation environment. The Go core was cross-compiled for both Mac architectures. A Mac running Audio MIDI Setup must see the connected interface.
+
+## Tests
+
+`go test -v ./...` uses locally generated synthetic bank data. To run real reference tests, set `KORG_REFERENCE_DIR` to a local directory containing `JAYB.X5`, `JayB_X5D.syx`, and `BOSNA.05R`. These files are **not** distributed in this repository. Synthetic tests do not establish hardware compatibility. Windows-specific diagnostic tests run on the Windows runner.
+
+## Build artifacts on GitHub
+
+Push the repository to `main`, open **Actions**, select **Build desktop applications**, open the run, and download the artifacts once both jobs pass. Private repositories use the account's Actions allowance; macOS runner minutes may count at a higher rate. Workflow artifacts are not public releases.
+
+## Logs
+
+- Windows: `%LOCALAPPDATA%\KorgX5Studio\Logs\`
+- macOS: `~/Library/Logs/KorgX5Studio/`
+
+Both platforms expose an Open log folder button. Logs stay local and may contain file paths or MIDI endpoint names. Review before sharing.
+
+## Known limitations
+
+The Windows v0.8 UI and hardware functionality were not retested here. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require compilation and physical testing. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included. Source visibility and license are left to the owner; no public license is assigned automatically.

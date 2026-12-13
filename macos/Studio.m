@@ -1,0 +1,140 @@
+// Native AppKit frontend for the shared Go conversion core. macOS 12+.
+#import <Cocoa/Cocoa.h>
+#import <CoreMIDI/CoreMIDI.h>
+#import <CommonCrypto/CommonDigest.h>
+
+@class Studio;
+@interface DropView : NSView
+@property(nonatomic, copy) void (^dropped)(NSArray<NSURL *> *);
+@end
+@implementation DropView
+- (instancetype)initWithFrame:(NSRect)r { if ((self=[super initWithFrame:r])) [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]]; return self; }
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)s { return NSDragOperationCopy; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)s {
+ NSArray *urls=[[s draggingPasteboard] readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+ if(!urls.count)return NO; if(self.dropped)self.dropped(urls);return YES;
+}
+@end
+
+@interface Studio : NSObject <NSApplicationDelegate>
+@property(nonatomic, strong) NSWindow *window;
+@property(nonatomic, strong) NSStackView *layout;
+@property(nonatomic, strong) NSTextView *activity;
+@property(nonatomic, strong) NSPopUpButton *channel,*inputs,*outputs;
+@property(nonatomic, strong) NSTextField *delay;
+@property(nonatomic, strong) NSStepper *stepper;
+@property(nonatomic, strong) NSButton *strict,*choose,*send,*receive,*stop,*save,*refresh;
+@property(nonatomic, strong) NSURL *lastExport,*logURL;
+@property(nonatomic, strong) NSFileHandle *logFile;
+@property(nonatomic, strong) NSArray<NSNumber *> *sources,*destinations;
+@property MIDIClientRef client;
+@property MIDIPortRef inputPort;
+@property MIDIEndpointRef inputSource,sendDestination;
+@property(nonatomic, strong) NSArray<NSData *> *messages;
+@property(nonatomic, strong) NSArray<NSNumber *> *ackCodes;
+@property NSUInteger index,generation,sendPause,confirmed;
+@property BOOL sending,receiving,stopping,inFlight,requireAck,driverDone,accepted,captureBad;
+@property UInt8 expected,ackChannel;
+@property(nonatomic, strong) NSMutableData *partial,*capture;
+- (void)sent:(NSUInteger)generation remaining:(UInt32)remaining;
+- (void)processFiles:(NSArray<NSURL *> *)urls;
+- (void)inputBytes:(NSData *)data;
+- (void)disconnect;
+- (void)update;
+- (void)sendNext;
+- (void)finish:(NSString *)message;
+- (void)advance;
+- (void)handleAck:(NSData *)message;
+@end
+
+// Request memory must remain valid until CoreMIDI's completion callback.
+typedef struct { MIDISysexSendRequest request; void *owner; NSUInteger generation; UInt8 *bytes; } SendContext;
+static void Finished(MIDISysexSendRequest *r);
+static NSString *Digest(NSData *data){unsigned char h[CC_SHA256_DIGEST_LENGTH];CC_SHA256(data.bytes,(CC_LONG)data.length,h);NSMutableString *s=[NSMutableString string];for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++)[s appendFormat:@"%02x",h[i]];return s;}
+
+@implementation Studio
+- (void)log:(NSString *)s {
+ NSString *line=[NSString stringWithFormat:@"%@ %@\n",[NSDate date],s];
+ if(self.activity){[self.activity.textStorage appendAttributedString:[[NSAttributedString alloc]initWithString:line]];[self.activity scrollRangeToVisible:NSMakeRange(self.activity.string.length,0)];}
+ @try{[self.logFile writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];[self.logFile synchronizeFile];}@catch(NSException *e){NSLog(@"Log failed: %@",e);self.logFile=nil;}
+}
+- (void)setupLog {
+ NSURL *dir=[NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/KorgX5Studio"] isDirectory:YES];
+ NSError *error=nil;[[NSFileManager defaultManager]createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&error];
+ if(error){[self log:error.localizedDescription];return;}
+ self.logURL=[dir URLByAppendingPathComponent:[NSString stringWithFormat:@"Korg-X5-Studio-%@.log",NSUUID.UUID.UUIDString]];
+ if(![[NSFileManager defaultManager]createFileAtPath:self.logURL.path contents:nil attributes:@{NSFilePosixPermissions:@0600}]){[self log:@"Cannot create diagnostic file"];return;}
+ self.logFile=[NSFileHandle fileHandleForWritingToURL:self.logURL error:&error];if(error)[self log:error.localizedDescription];
+}
+- (void)alert:(NSString *)s {NSAlert *a=[NSAlert new];a.messageText=s;[a runModal];}
+- (BOOL)confirm:(NSString *)s {NSAlert *a=[NSAlert new];a.messageText=s;a.informativeText=@"Back up the keyboard first. Existing sounds may be overwritten.";[a addButtonWithTitle:@"Continue"];[a addButtonWithTitle:@"Cancel"];return [a runModal]==NSAlertFirstButtonReturn;}
+- (NSButton *)button:(NSString *)s action:(SEL)a {return [NSButton buttonWithTitle:s target:self action:a];}
+- (void)row:(NSArray<NSView *> *)views {NSStackView *r=[NSStackView stackViewWithViews:views];r.orientation=NSUserInterfaceLayoutOrientationHorizontal;r.alignment=NSLayoutAttributeCenterY;r.spacing=8;[self.layout addArrangedSubview:r];}
+- (void)applicationDidFinishLaunching:(NSNotification *)n {
+ self.window=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,730,700) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];self.window.title=@"Korg X5 Studio — macOS preview";
+ DropView *root=[[DropView alloc]initWithFrame:self.window.contentView.bounds];self.window.contentView=root;__weak Studio *weakSelf=self;root.dropped=^(NSArray *urls){[weakSelf processFiles:urls];};
+ self.layout=[NSStackView new];self.layout.orientation=NSUserInterfaceLayoutOrientationVertical;self.layout.alignment=NSLayoutAttributeLeading;self.layout.spacing=12;self.layout.translatesAutoresizingMaskIntoConstraints=NO;[root addSubview:self.layout];
+ [NSLayoutConstraint activateConstraints:@[[self.layout.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20],[self.layout.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20],[self.layout.topAnchor constraintEqualToAnchor:root.topAnchor constant:20],[self.layout.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-20]]];
+ NSTextField *title=[NSTextField labelWithString:@"Korg X5 Studio | Offline converter + SysEx transfer"];title.font=[NSFont boldSystemFontOfSize:17];[self.layout addArrangedSubview:title];
+ self.choose=[self button:@"Select X5 / 05R…" action:@selector(chooseFiles:)];self.channel=[NSPopUpButton new];for(int i=1;i<=16;i++)[self.channel addItemWithTitle:[NSString stringWithFormat:@"%d",i]];
+ [self row:@[self.choose,[NSTextField labelWithString:@"MIDI channel"],self.channel]];[self.layout addArrangedSubview:[NSTextField labelWithString:@"Drop X5 / 05R files here. Review each bank before export."]];
+ self.inputs=[NSPopUpButton new];self.outputs=[NSPopUpButton new];self.refresh=[self button:@"Refresh ports" action:@selector(refreshPorts:)];
+ [self row:@[[NSTextField labelWithString:@"MIDI output"],self.outputs,self.refresh]];[self row:@[[NSTextField labelWithString:@"MIDI input"],self.inputs]];
+ self.delay=[NSTextField textFieldWithString:@"250"];[self.delay.widthAnchor constraintEqualToConstant:100].active=YES;self.stepper=[NSStepper new];self.stepper.minValue=10;self.stepper.maxValue=60000;self.stepper.increment=10;self.stepper.integerValue=250;self.stepper.target=self;self.stepper.action=@selector(step:);self.delay.target=self;self.delay.action=@selector(delayEdited:);
+ [self row:@[[NSTextField labelWithString:@"Transfer Delay"],self.delay,self.stepper,[NSTextField labelWithString:@"ms (10–60000)"]]];
+ self.strict=[NSButton checkboxWithTitle:@"Require Korg processing confirmation (both MIDI cables)" target:nil action:nil];self.strict.state=NSControlStateValueOff;[self.layout addArrangedSubview:self.strict];
+ self.send=[self button:@"Send SYX file…" action:@selector(sendFile:)];self.receive=[self button:@"Start receiving" action:@selector(startReceive:)];self.stop=[self button:@"Stop transfer" action:@selector(stopTransfer:)];self.save=[self button:@"Save received SYX…" action:@selector(saveCapture:)];
+ [self row:@[self.send,self.receive,self.stop]];[self row:@[self.save,[self button:@"Open log folder" action:@selector(openLogs:)]]];
+ [self.layout addArrangedSubview:[NSTextField labelWithString:@"Activity / results"]];NSScrollView *scroll=[NSScrollView new];scroll.hasVerticalScroller=YES;scroll.borderType=NSBezelBorder;self.activity=[NSTextView new];self.activity.editable=NO;self.activity.font=[NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];self.activity.verticallyResizable=YES;self.activity.autoresizingMask=NSViewWidthSizable;scroll.documentView=self.activity;[self.layout addArrangedSubview:scroll];[scroll.widthAnchor constraintEqualToAnchor:self.layout.widthAnchor].active=YES;[scroll.heightAnchor constraintGreaterThanOrEqualToConstant:150].active=YES;[scroll setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationVertical];
+ [self setupLog];[self log:@"macOS native preview. No physical transfer test performed. Global / Multi settings excluded."];
+ MIDIClientRef client=0;OSStatus e=MIDIClientCreate(CFSTR("Korg X5 Studio"),NULL,NULL,&client);self.client=client;if(e)[self log:[NSString stringWithFormat:@"MIDIClientCreate: %d",(int)e]];
+ self.partial=[NSMutableData data];self.capture=[NSMutableData data];[self refreshPorts:nil];[self.window center];[self.window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
+}
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)s {return YES;}
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)s {if(self.inFlight){[self alert:@"A SysEx message is in flight. Wait for CoreMIDI to finish before closing."];return NSTerminateCancel;}return NSTerminateNow;}
+- (void)applicationWillTerminate:(NSNotification *)n {[self disconnect];if(self.client)MIDIClientDispose(self.client);[self.logFile closeFile];}
+- (void)openLogs:(id)s {if(self.logURL)[[NSWorkspace sharedWorkspace]openURL:[self.logURL URLByDeletingLastPathComponent]];}
+- (void)delayEdited:(id)s {NSInteger v=self.delay.integerValue;if(v>=10&&v<=60000)self.stepper.integerValue=v;}
+- (void)step:(id)s {self.delay.integerValue=self.stepper.integerValue;}
+- (NSInteger)validDelay {NSString *s=self.delay.stringValue;NSCharacterSet *bad=[[NSCharacterSet decimalDigitCharacterSet]invertedSet];if(!s.length||[s rangeOfCharacterFromSet:bad].location!=NSNotFound||self.delay.integerValue<10||self.delay.integerValue>60000)return -1;return self.delay.integerValue;}
+- (NSDictionary *)core:(NSArray<NSString *> *)args {
+ NSURL *tool=[[NSBundle mainBundle].bundleURL URLByAppendingPathComponent:@"Contents/MacOS/korg-core"];NSTask *task=[NSTask new];task.executableURL=tool;task.arguments=args;NSPipe *p=[NSPipe pipe];task.standardOutput=p;task.standardError=[NSFileHandle fileHandleWithNullDevice];NSError *e=nil;if(![task launchAndReturnError:&e])return @{@"error":e.localizedDescription?:@"Cannot start shared core"};NSData *d=[p.fileHandleForReading readDataToEndOfFile];[task waitUntilExit];id r=[NSJSONSerialization JSONObjectWithData:d options:0 error:&e];if(task.terminationStatus||![r isKindOfClass:NSDictionary.class])return @{@"error":e.localizedDescription?:@"Shared core failed"};return r;
+}
+- (void)chooseFiles:(id)s {NSOpenPanel *p=[NSOpenPanel openPanel];p.allowsMultipleSelection=YES;p.canChooseDirectories=NO;p.allowedFileTypes=@[@"x5",@"05r"];if([p runModal]==NSModalResponseOK)[self processFiles:p.URLs];}
+- (void)processFiles:(NSArray<NSURL *> *)urls {
+ if(self.sending||self.receiving){[self log:@"Stop MIDI activity before converting."];return;}
+ for(NSURL *url in urls){@autoreleasepool{NSDictionary *data=[self core:@[@"inspect",url.path]];if(data[@"error"]){[self log:[NSString stringWithFormat:@"%@ — %@",url.lastPathComponent,data[@"error"]]];continue;}
+ NSAlert *a=[NSAlert new];a.messageText=url.lastPathComponent;a.informativeText=@"Select programs, combinations and drum kits. Original slots are preserved. Combinations can depend on programs and drums.";[a addButtonWithTitle:@"Convert selected"];[a addButtonWithTitle:@"Skip file"];[a addButtonWithTitle:@"Cancel batch"];
+ NSView *access=[[NSView alloc]initWithFrame:NSMakeRect(0,0,480,350)];NSScrollView *scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(0,0,480,310)];scroll.hasVerticalScroller=YES;NSView *doc=[[NSView alloc]initWithFrame:NSMakeRect(0,0,460,201*24+45)];NSMutableArray<NSButton *> *checks=[NSMutableArray array];
+ for(int i=0;i<201;i++){NSString *name=i<100?[NSString stringWithFormat:@"Program A%02d — %@",i,data[@"programs"][i]]:i<200?[NSString stringWithFormat:@"Combination %02d — %@",i-100,data[@"combinations"][i-100]]:@"Drum kits 1 + 2";NSButton *b=[NSButton checkboxWithTitle:name target:nil action:nil];b.frame=NSMakeRect(8,doc.frame.size.height-30-i*24,440,22);b.state=NSControlStateValueOn;[doc addSubview:b];[checks addObject:b];}
+ scroll.documentView=doc;[scroll.contentView scrollToPoint:NSMakePoint(0,doc.frame.size.height-310)];[scroll reflectScrolledClipView:scroll.contentView];[access addSubview:scroll];
+ // Select/clear buttons use the checkboxes as represented objects via a retained alert helper.
+ NSButton *all=[NSButton buttonWithTitle:@"Select all" target:self action:@selector(selectAllReview:)];all.frame=NSMakeRect(0,315,120,30);all.identifier=@"all";NSButton *none=[NSButton buttonWithTitle:@"Clear all" target:self action:@selector(selectAllReview:)];none.frame=NSMakeRect(125,315,120,30);none.identifier=@"none";[access addSubview:all];[access addSubview:none];a.accessoryView=access;
+ NSModalResponse result=[a runModal];if(result==NSAlertThirdButtonReturn)break;if(result!=NSAlertFirstButtonReturn)continue;
+ NSMutableString *bits=[NSMutableString string];for(NSButton *b in checks)[bits appendString:b.state==NSControlStateValueOn?@"1":@"0"];
+ NSDictionary *out=[self core:@[@"convert",url.path,self.channel.titleOfSelectedItem,bits]];if(out[@"error"]){[self log:out[@"error"]];continue;}self.lastExport=[NSURL fileURLWithPath:out[@"path"]];[self log:[NSString stringWithFormat:@"Converted %@ → %@ (%@ bytes)",url.lastPathComponent,self.lastExport.path,out[@"bytes"]]];
+ }}
+}
+- (void)selectAllReview:(NSButton *)sender {for(NSView *v in sender.superview.subviews)if([v isKindOfClass:NSScrollView.class])for(NSView *item in ((NSScrollView *)v).documentView.subviews)if([item isKindOfClass:NSButton.class])((NSButton *)item).state=[sender.identifier isEqualToString:@"all"]?NSControlStateValueOn:NSControlStateValueOff;}
+- (NSString *)name:(MIDIEndpointRef)e {CFStringRef name=NULL;OSStatus r=MIDIObjectGetStringProperty(e,kMIDIPropertyDisplayName,&name);if(r||!name)return [NSString stringWithFormat:@"Endpoint %u",e];return CFBridgingRelease(name);}
+- (void)refreshPorts:(id)s {if(self.sending||self.receiving)return;NSMutableArray *in=[NSMutableArray array],*out=[NSMutableArray array];[self.inputs removeAllItems];[self.outputs removeAllItems];for(ItemCount i=0;i<MIDIGetNumberOfSources();i++){MIDIEndpointRef e=MIDIGetSource(i);if(e){[in addObject:@(e)];[self.inputs addItemWithTitle:[NSString stringWithFormat:@"%@ [%lu]",[self name:e],(unsigned long)i]];}}for(ItemCount i=0;i<MIDIGetNumberOfDestinations();i++){MIDIEndpointRef e=MIDIGetDestination(i);if(e){[out addObject:@(e)];[self.outputs addItemWithTitle:[NSString stringWithFormat:@"%@ [%lu]",[self name:e],(unsigned long)i]];}}self.sources=in;self.destinations=out;[self log:[NSString stringWithFormat:@"MIDI sources=%@ destinations=%@",self.inputs.itemTitles,self.outputs.itemTitles]];[self update];}
+- (void)update {BOOL idle=!self.sending&&!self.receiving;self.choose.enabled=idle;self.refresh.enabled=idle;self.inputs.enabled=idle;self.outputs.enabled=idle;self.delay.enabled=idle;self.stepper.enabled=idle;self.strict.enabled=idle;self.send.enabled=idle&&self.destinations.count>0&&self.client;self.receive.enabled=idle&&self.sources.count>0&&self.client;self.stop.enabled=!idle;self.save.enabled=idle&&!self.captureBad&&self.capture.length>0;}
+- (BOOL)connectInput {if(self.inputs.indexOfSelectedItem<0||self.inputs.indexOfSelectedItem>=self.sources.count)return NO;MIDIEndpointRef src=self.sources[self.inputs.indexOfSelectedItem].unsignedIntValue;MIDIPortRef port=0;__weak Studio *weakSelf=self;NSUInteger generation=self.generation;
+ OSStatus r=MIDIInputPortCreateWithBlock(self.client,CFSTR("Korg input"),&port,^(const MIDIPacketList *list,void *ref){NSMutableData *bytes=[NSMutableData data];const MIDIPacket *packet=&list->packet[0];for(UInt32 i=0;i<list->numPackets;i++){[bytes appendBytes:packet->data length:packet->length];packet=MIDIPacketNext(packet);}dispatch_async(dispatch_get_main_queue(),^{Studio *s=weakSelf;if(s&&s.generation==generation)[s inputBytes:bytes];});});
+ if(!r)r=MIDIPortConnectSource(port,src,NULL);if(r){if(port)MIDIPortDispose(port);[self log:[NSString stringWithFormat:@"CoreMIDI input open failed: %d",(int)r]];return NO;}self.inputPort=port;self.inputSource=src;return YES;}
+- (void)disconnect {if(self.inputPort){MIDIPortDisconnectSource(self.inputPort,self.inputSource);MIDIPortDispose(self.inputPort);self.inputPort=0;self.inputSource=0;}}
+- (void)startReceive:(id)sender {if(self.sending||self.receiving)return;self.generation++;[self.partial setLength:0];[self.capture setLength:0];self.captureBad=NO;self.receiving=YES;if(![self connectInput]){self.receiving=NO;[self alert:@"Cannot open MIDI input"];return;}[self log:@"Receiving: trigger the keyboard's data dump, wait for completion, then Stop."];[self update];}
+- (void)inputBytes:(NSData *)data {const UInt8 *b=data.bytes;for(NSUInteger i=0;i<data.length;i++){UInt8 x=b[i];if(x>=0xf8)continue;if(x==0xf0){if(self.partial.length&&self.receiving)self.captureBad=YES;[self.partial setLength:0];[self.partial appendBytes:&x length:1];continue;}if(!self.partial.length)continue;if(x==0xf7){[self.partial appendBytes:&x length:1];NSData *m=[self.partial copy];[self.partial setLength:0];if(m.length<3){if(self.receiving)self.captureBad=YES;continue;}if(self.receiving){if(self.capture.length+m.length>16*1024*1024){self.captureBad=YES;[self stopTransfer:nil];return;}[self.capture appendData:m];[self log:[NSString stringWithFormat:@"Received %lu bytes SHA256 %@",(unsigned long)m.length,Digest(m)]];}else if(self.sending&&self.requireAck)[self handleAck:m];continue;}if(x>=0x80||self.partial.length>=16*1024*1024){if(self.receiving)self.captureBad=YES;[self.partial setLength:0];continue;}[self.partial appendBytes:&x length:1];}}
+- (void)saveCapture:(id)s {if(self.receiving||self.sending||self.captureBad||!self.capture.length)return;NSSavePanel *p=[NSSavePanel savePanel];p.nameFieldStringValue=@"Korg-backup.syx";p.allowedFileTypes=@[@"syx"];if([p runModal]==NSModalResponseOK){NSError *e=nil;if([self.capture writeToURL:p.URL options:NSDataWritingWithoutOverwriting error:&e])[self log:[NSString stringWithFormat:@"Saved capture %@",p.URL.path]];else [self alert:e.localizedDescription];}}
+- (void)sendFile:(id)s {if(self.sending||self.receiving)return;NSInteger delay=[self validDelay];if(delay<0){[self alert:@"Enter a whole number from 10 to 60000 ms."];return;}NSOpenPanel *p=[NSOpenPanel openPanel];p.canChooseDirectories=NO;p.allowedFileTypes=@[@"syx"];if(self.lastExport){p.directoryURL=[self.lastExport URLByDeletingLastPathComponent];}if([p runModal]!=NSModalResponseOK)return;NSDictionary *r=[self core:@[@"split",p.URL.path]];if(r[@"error"]){[self alert:r[@"error"]];return;}if(![self confirm:[NSString stringWithFormat:@"Send %@ (%@ bytes)?",p.URL.lastPathComponent,r[@"bytes"]]])return;
+ NSMutableArray *ms=[NSMutableArray array];for(NSString *encoded in r[@"messages"]){NSData *d=[[NSData alloc]initWithBase64EncodedString:encoded options:0];if(!d){[self alert:@"Invalid core response"];return;}[ms addObject:d];}if(!ms.count)return;
+ if(self.outputs.indexOfSelectedItem<0||self.outputs.indexOfSelectedItem>=self.destinations.count)return;self.sendDestination=self.destinations[self.outputs.indexOfSelectedItem].unsignedIntValue;self.messages=ms;self.ackCodes=r[@"ackCodes"];self.index=0;self.confirmed=0;self.sendPause=delay;self.stopping=NO;self.sending=YES;self.generation++;self.requireAck=self.strict.state==NSControlStateValueOn;[self.partial setLength:0];if(self.requireAck&&![self connectInput]){[self finish:@"Cannot open confirmation input; no data sent."];return;}[self log:[NSString stringWithFormat:@"Send %@, %lu messages; output=%@ delay=%ldms strict=%d",p.URL.path,(unsigned long)ms.count,self.outputs.titleOfSelectedItem,(long)delay,self.requireAck]];[self update];[self sendNext];}
+- (void)sendNext {if(!self.sending||self.stopping){[self finish:@"Stopped. Partial data may have reached the instrument."];return;}if(self.index>=self.messages.count){[self finish:[NSString stringWithFormat:@"All messages sent by CoreMIDI; %lu Korg replies. Verify the instrument; delivery alone is not proof of acceptance.",(unsigned long)self.confirmed]];return;}NSData *m=self.messages[self.index];const UInt8 *b=m.bytes;self.expected=self.requireAck?self.ackCodes[self.index].unsignedCharValue:0;self.ackChannel=self.expected?b[2]:0;self.driverDone=NO;self.accepted=NO;SendContext *c=calloc(1,sizeof(*c));if(c)c->bytes=malloc(m.length);if(!c||!c->bytes){if(c)free(c);[self finish:@"Memory allocation failed"];return;}memcpy(c->bytes,m.bytes,m.length);c->owner=(__bridge_retained void *)self;c->generation=self.generation;c->request.destination=self.sendDestination;c->request.data=c->bytes;c->request.bytesToSend=(UInt32)m.length;c->request.complete=false;c->request.completionProc=Finished;c->request.completionRefCon=c;self.inFlight=YES;[self log:[NSString stringWithFormat:@"Sending %lu/%lu, %lu bytes SHA256 %@",(unsigned long)self.index+1,(unsigned long)self.messages.count,(unsigned long)m.length,Digest(m)]];OSStatus r=MIDISendSysex(&c->request);if(r){self.inFlight=NO;CFBridgingRelease(c->owner);free(c->bytes);free(c);[self finish:[NSString stringWithFormat:@"MIDISendSysex error %d; partial data may have reached instrument",(int)r]];}}
+- (void)sent:(NSUInteger)generation remaining:(UInt32)remaining {self.inFlight=NO;if(!self.sending||generation!=self.generation)return;if(self.stopping||remaining){[self finish:@"Stopped or incomplete CoreMIDI transfer; verify instrument."];return;}self.driverDone=YES;[self log:@"CoreMIDI completed message."];if(self.expected&&!self.accepted){NSUInteger i=self.index;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,15*NSEC_PER_SEC),dispatch_get_main_queue(),^{if(self.sending&&self.generation==generation&&self.index==i&&!self.accepted)[self finish:@"Korg confirmation timed out. Remaining messages not sent."];});return;}[self advance];}
+- (void)handleAck:(NSData *)m {const UInt8 *b=m.bytes;if(!self.expected||m.length!=6||b[0]!=0xf0||b[1]!=0x42||b[2]!=self.ackChannel||b[3]!=0x36||b[5]!=0xf7)return;if(b[4]==0x24||b[4]==0x26||b[4]==0x22){self.stopping=YES;[self log:[NSString stringWithFormat:@"Korg error %02X",b[4]]];if(!self.inFlight)[self finish:@"Korg rejected a message."];return;}if(b[4]==self.expected&&!self.accepted){self.accepted=YES;self.confirmed++;[self log:@"Korg processing confirmed."];if(self.driverDone)[self advance];}}
+- (void)advance {self.index++;NSUInteger generation=self.generation;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)self.sendPause*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(self.sending&&self.generation==generation)[self sendNext];});}
+- (void)finish:(NSString *)message {if(self.inFlight){self.stopping=YES;return;}self.sending=NO;self.stopping=NO;self.generation++;[self disconnect];[self log:message];[self update];}
+- (void)stopTransfer:(id)s {if(self.receiving){self.receiving=NO;self.generation++;[self disconnect];if(self.partial.length)self.captureBad=YES;[self log:self.captureBad?@"Capture incomplete or malformed; cannot save.":@"Capture stopped. Verify the backup before writing."];[self update];}else if(self.sending){self.stopping=YES;[self log:@"Stopping after in-flight message; no further messages will be sent."];if(!self.inFlight)[self finish:@"Transfer stopped; partial data may have reached instrument."];}}
+@end
+static void Finished(MIDISysexSendRequest *r){SendContext *c=r->completionRefCon;Studio *owner=CFBridgingRelease(c->owner);NSUInteger gen=c->generation;UInt32 remaining=r->bytesToSend;free(c->bytes);free(c);dispatch_async(dispatch_get_main_queue(),^{[owner sent:gen remaining:remaining];});}
+int main(int argc,const char *argv[]){@autoreleasepool{NSApplication *app=[NSApplication sharedApplication];Studio *studio=[Studio new];app.delegate=studio;[app setActivationPolicy:NSApplicationActivationPolicyRegular];[app run];}return 0;}

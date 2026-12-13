@@ -1,0 +1,12 @@
+/dist/
+*.exe
+*.app
+*.dmg
+*.syx
+*.SYX
+*.x5
+*.X5
+*.05r
+*.05R
+*.log
+.DS_Store

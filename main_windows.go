@@ -1,0 +1,1692 @@
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+var u = syscall.NewLazyDLL("user32.dll")
+var k = syscall.NewLazyDLL("kernel32.dll")
+var g = syscall.NewLazyDLL("gdi32.dll")
+var d = syscall.NewLazyDLL("comdlg32.dll")
+var shell = syscall.NewLazyDLL("shell32.dll")
+var def = u.NewProc("DefWindowProcW")
+var send = u.NewProc("SendMessageW")
+var create = u.NewProc("CreateWindowExW")
+var setText = u.NewProc("SetWindowTextW")
+var msgbox = u.NewProc("MessageBoxW")
+var mainwin, instance, font, fileLabel, channelBox, results uintptr
+var previewActive bool
+var sources []string
+var lastConvertedSYX string
+
+const (
+	idChoose  = 101
+	idConvert = 102
+	wmCreate  = 1
+	wmDestroy = 2
+	wmCommand = 0x111
+	wmSetFont = 0x30
+	wsChild   = 0x40000000
+	wsVisible = 0x10000000
+	wsTab     = 0x10000
+)
+
+func ptr(s string) uintptr     { return uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(s))) }
+func text(h uintptr, s string) { setText.Call(h, ptr(s)) }
+func alert(s string)           { msgbox.Call(mainwin, ptr(s), ptr("Korg X5 Converter"), 0x30) }
+func control(class, caption string, style, ex uintptr, x, y, w, h, id int) uintptr {
+	a, _, _ := create.Call(ex, ptr(class), ptr(caption), style|wsChild|wsVisible, uintptr(x), uintptr(y), uintptr(w), uintptr(h), mainwin, uintptr(id), instance, 0)
+	send.Call(a, wmSetFont, font, 1)
+	return a
+}
+
+type wndclass struct {
+	Size, Style                                                        uint32
+	Proc                                                               uintptr
+	ClsExtra, WndExtra                                                 int32
+	Instance, Icon, Cursor, Background, MenuName, ClassName, IconSmall uintptr
+}
+type point struct{ X, Y int32 }
+type message struct {
+	Hwnd           uintptr
+	Message        uint32
+	WParam, LParam uintptr
+	Time           uint32
+	Pt             point
+	Private        uint32
+}
+type ofn struct {
+	Size                                             uint32
+	Owner, Instance, Filter, CustomFilter            uintptr
+	MaxCustomFilter, FilterIndex                     uint32
+	File                                             uintptr
+	MaxFile                                          uint32
+	FileTitle                                        uintptr
+	MaxFileTitle                                     uint32
+	InitialDir, Title                                uintptr
+	Flags                                            uint32
+	FileOffset, FileExtension                        uint16
+	DefExt, CustomData, Hook, TemplateName, Reserved uintptr
+	Reserved2, FlagsEx                               uint32
+}
+
+func chooseFiles(ext, title string, multi bool) []string {
+	var initialDir, initialName string
+	if ext == "syx" && !multi {
+		initialDir, initialName = syxDialogSeed(lastConvertedSYX)
+		if initialDir != "" {
+			diag("Opening SYX dialog folder=%q file=%q", initialDir, initialName)
+			selected, handled := openSYXInFolder(title, initialDir, initialName)
+			if handled {
+				if selected == "" {
+					return nil
+				}
+				return []string{selected}
+			}
+			diag("Modern file dialog unavailable; falling back to original dialog with explicit path")
+		}
+	}
+	buf := make([]uint16, 65536)
+	var initialDirW *uint16
+	if initialDir != "" {
+		initialDirW = syscall.StringToUTF16Ptr(initialDir)
+	}
+	if initialName != "" {
+		copy(buf, syscall.StringToUTF16(initialName))
+	}
+	filter := syscall.StringToUTF16("Korg files") // replace terminal NUL with a multi-string filter
+	pattern := "*." + ext
+	if ext == "legacy" {
+		pattern = "*.x5;*.05r"
+	}
+	filter = append(filter, syscall.StringToUTF16(pattern)...)
+	filter = append(filter, 0)
+	flags := uint32(0x80000 | 0x1000 | 0x800 | 0x8 | 0x4)
+	if multi {
+		flags |= 0x200
+	}
+	f := ofn{Owner: mainwin, Filter: uintptr(unsafe.Pointer(&filter[0])), FilterIndex: 1, File: uintptr(unsafe.Pointer(&buf[0])), MaxFile: uint32(len(buf)), Title: ptr(title), InitialDir: uintptr(unsafe.Pointer(initialDirW)), Flags: flags}
+	f.Size = uint32(unsafe.Sizeof(f))
+	ok, _, _ := d.NewProc("GetOpenFileNameW").Call(uintptr(unsafe.Pointer(&f)))
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(filter)
+	runtime.KeepAlive(initialDirW)
+	if ok == 0 {
+		err, _, _ := d.NewProc("CommDlgExtendedError").Call()
+		if err != 0 {
+			alert(fmt.Sprintf("File dialog error: 0x%X", err))
+		}
+		return nil
+	}
+	var parts []string
+	for i := 0; i < len(buf) && buf[i] != 0; {
+		j := i
+		for j < len(buf) && buf[j] != 0 {
+			j++
+		}
+		parts = append(parts, syscall.UTF16ToString(buf[i:j]))
+		i = j + 1
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	if len(parts) == 1 {
+		return parts
+	}
+	var paths []string
+	for _, name := range parts[1:] {
+		paths = append(paths, filepath.Join(parts[0], name))
+	}
+	return paths
+}
+
+// IFileOpenDialog: SetFolder explicitly selects the converted file's directory.
+// A cancelled dialog is handled, not retried with a second dialog.
+type comGUID struct {
+	D1     uint32
+	D2, D3 uint16
+	D4     [8]byte
+}
+
+var clsidOpen = comGUID{0xdc1c5a9c, 0xe88a, 0x4dde, [8]byte{0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7}}
+var iidOpen = comGUID{0xd57c7288, 0xd4ad, 0x4768, [8]byte{0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60}}
+var iidShellItem = comGUID{0x43826d1e, 0xe718, 0x42ee, [8]byte{0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}}
+
+//go:uintptrescapes
+func comMethod(obj uintptr, index int, args ...uintptr) uintptr {
+	vtable := *(*uintptr)(unsafe.Pointer(obj))
+	method := *(*uintptr)(unsafe.Pointer(vtable + uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	r, _, _ := syscall.SyscallN(method, append([]uintptr{obj}, args...)...)
+	return r
+}
+func failedHR(r uintptr) bool { return int32(r) < 0 }
+func openSYXInFolder(title, dir, name string) (string, bool) {
+	ole := syscall.NewLazyDLL("ole32.dll")
+	r, _, _ := ole.NewProc("CoInitializeEx").Call(0, 2|4) // STA, disable OLE1 DDE
+	if failedHR(r) {
+		diag("File dialog CoInitializeEx HRESULT=0x%08X", uint32(r))
+		return "", false
+	}
+	defer ole.NewProc("CoUninitialize").Call()
+	var dialog uintptr
+	r, _, _ = ole.NewProc("CoCreateInstance").Call(uintptr(unsafe.Pointer(&clsidOpen)), 0, 1, uintptr(unsafe.Pointer(&iidOpen)), uintptr(unsafe.Pointer(&dialog)))
+	if failedHR(r) || dialog == 0 {
+		diag("File dialog CoCreateInstance HRESULT=0x%08X", uint32(r))
+		return "", false
+	}
+	defer comMethod(dialog, 2)
+	var folder uintptr
+	dirW := syscall.StringToUTF16Ptr(dir)
+	r, _, _ = shell.NewProc("SHCreateItemFromParsingName").Call(uintptr(unsafe.Pointer(dirW)), 0, uintptr(unsafe.Pointer(&iidShellItem)), uintptr(unsafe.Pointer(&folder)))
+	runtime.KeepAlive(dirW)
+	if failedHR(r) || folder == 0 {
+		diag("File dialog folder HRESULT=0x%08X", uint32(r))
+		return "", false
+	}
+	defer comMethod(folder, 2)
+	if r = comMethod(dialog, 12, folder); failedHR(r) {
+		diag("File dialog SetFolder HRESULT=0x%08X", uint32(r))
+		return "", false
+	}
+	var opts uint32
+	if r = comMethod(dialog, 10, uintptr(unsafe.Pointer(&opts))); failedHR(r) {
+		return "", false
+	}
+	// FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR
+	if r = comMethod(dialog, 9, uintptr(opts|0x40|0x800|0x1000|0x8)); failedHR(r) {
+		return "", false
+	}
+	label, pattern := syscall.StringToUTF16Ptr("SysEx files (*.syx)"), syscall.StringToUTF16Ptr("*.syx")
+	filter := struct{ Label, Pattern *uint16 }{label, pattern}
+	r = comMethod(dialog, 4, 1, uintptr(unsafe.Pointer(&filter)))
+	runtime.KeepAlive(filter)
+	if failedHR(r) {
+		return "", false
+	}
+	if r = comMethod(dialog, 5, 1); failedHR(r) {
+		return "", false
+	}
+	titleW := syscall.StringToUTF16Ptr(title)
+	r = comMethod(dialog, 17, uintptr(unsafe.Pointer(titleW)))
+	runtime.KeepAlive(titleW)
+	if failedHR(r) {
+		return "", false
+	}
+	if name != "" {
+		fileW := syscall.StringToUTF16Ptr(filepath.Base(name))
+		r = comMethod(dialog, 15, uintptr(unsafe.Pointer(fileW)))
+		runtime.KeepAlive(fileW)
+		if failedHR(r) {
+			return "", false
+		}
+	}
+	r = comMethod(dialog, 3, mainwin)
+	if uint32(r) == 0x800704c7 {
+		return "", true
+	}
+	if failedHR(r) {
+		diag("File dialog Show HRESULT=0x%08X", uint32(r))
+		return "", false
+	}
+	var item uintptr
+	if r = comMethod(dialog, 20, uintptr(unsafe.Pointer(&item))); failedHR(r) || item == 0 {
+		alert("Could not obtain the selected file.")
+		return "", true
+	}
+	defer comMethod(item, 2)
+	var path uintptr
+	if r = comMethod(item, 5, 0x80058000, uintptr(unsafe.Pointer(&path))); failedHR(r) || path == 0 {
+		alert("Could not obtain the selected file path.")
+		return "", true
+	}
+	defer ole.NewProc("CoTaskMemFree").Call(path)
+	chars := make([]uint16, 0, 260)
+	for i := 0; i < 32768; i++ {
+		v := *(*uint16)(unsafe.Pointer(path + uintptr(i)*2))
+		if v == 0 {
+			return syscall.UTF16ToString(chars), true
+		}
+		chars = append(chars, v)
+	}
+	alert("Selected file path is too long.")
+	return "", true
+}
+
+// Retrieve all paths from Windows Explorer, using Unicode and the exact reported length.
+func droppedPaths(drop uintptr) []string {
+	defer shell.NewProc("DragFinish").Call(drop)
+	query := shell.NewProc("DragQueryFileW")
+	n, _, _ := query.Call(drop, 0xffffffff, 0, 0)
+	var paths []string
+	for i := uintptr(0); i < n; i++ {
+		size, _, _ := query.Call(drop, i, 0, 0)
+		if size == 0 || size > 32767 {
+			diag("Drop: unreadable path index=%d length=%d", i, size)
+			continue
+		}
+		b := make([]uint16, size+1)
+		got, _, _ := query.Call(drop, i, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)))
+		if got == size {
+			paths = append(paths, syscall.UTF16ToString(b))
+		} else {
+			diag("Drop: path read failed index=%d", i)
+		}
+		runtime.KeepAlive(b)
+	}
+	return paths
+}
+func onDrop(drop uintptr) {
+	paths := droppedPaths(drop)
+	if busy() || previewActive {
+		alert("Finish the current operation before dropping files.")
+		return
+	}
+	if len(paths) == 0 {
+		return
+	}
+	sources = paths
+	text(fileLabel, fmt.Sprintf("%d dropped file(s) - review contents", len(paths)))
+	diag("Explorer drop: %d paths", len(paths))
+	run()
+}
+func choose() {
+	paths := chooseFiles("legacy", "Select original Korg X5 or 05R files", true)
+	if len(paths) == 0 {
+		return
+	}
+	sources = paths
+	if len(sources) == 1 {
+		text(fileLabel, filepath.Base(sources[0]))
+	} else {
+		text(fileLabel, fmt.Sprintf("%d files selected", len(sources)))
+	}
+	text(results, "Ready. Click Review and convert to select sounds and save beside originals.")
+}
+func run() {
+	if previewActive || busy() {
+		return
+	}
+	if len(sources) == 0 {
+		alert("Select at least one X5 or 05R file first.")
+		return
+	}
+	idx, _, _ := send.Call(channelBox, 0x147, 0, 0)
+	ch := int(idx) + 1
+	if ch < 1 || ch > 16 {
+		alert("Select a valid MIDI channel.")
+		return
+	}
+	previewActive = true
+	defer func() { previewActive = false }()
+	resetLog()
+	success, skipped, failed := 0, 0, 0
+	paths := append([]string(nil), sources...)
+	logLine("Reviewing %d file(s). Outputs beside originals.", len(paths))
+	for i, p := range paths {
+		raw, e := readLegacy(p)
+		if e != nil {
+			failed++
+			logLine("ERROR: %s: %v", p, e)
+			continue
+		}
+		sel, action := reviewLegacy(p, raw, i+1, len(paths))
+		if action == 2 {
+			skipped += len(paths) - i
+			logLine("Remaining batch cancelled.")
+			break
+		}
+		if action != 1 {
+			skipped++
+			logLine("Skipped: %s", p)
+			continue
+		}
+		data, e := convertSelection(raw, ch, sel)
+		if e != nil {
+			failed++
+			logLine("ERROR: %s: %v", p, e)
+			continue
+		}
+		output, e := saveUnique(p, data)
+		if e != nil {
+			failed++
+			logLine("ERROR: %s: %v", p, e)
+			continue
+		}
+		success++
+		lastConvertedSYX = output
+		diag("Latest converted SYX path=%q", output)
+		logLine("OK: %s | %d bytes | channel %d | Programs %d | Combinations %d | Drum pair %t", output, len(data), ch, countSounds(sel.Programs), countSounds(sel.Combinations), sel.DrumPair)
+		u.NewProc("UpdateWindow").Call(results)
+	}
+	logLine("Converted %d of %d files (%d skipped, %d failed).", success, len(paths), skipped, failed)
+}
+
+// Native modal preview with one checkbox per named sound. The drum dump is an indivisible bank.
+var reviewWin, reviewList uintptr
+var reviewAction int
+var reviewRaw []byte
+var reviewTitle string
+var reviewClass *uint16
+
+const reviewRows = 201
+
+// LVITEMW prefix plus trailing fields; only text/state is requested.
+type lvItem struct {
+	Mask               uint32
+	Item, Sub          int32
+	State, StateMask   uint32
+	Text               uintptr
+	TextMax, Image     int32
+	Param              uintptr
+	Indent, Group      int32
+	Columns            uint32
+	PColumns, PFormats uintptr
+	GroupIndex         int32
+}
+type lvColumn struct {
+	Mask, Format                                                   uint32
+	Width                                                          int32
+	Text                                                           uintptr
+	TextMax, Sub, Image, Order, MinWidth, DefaultWidth, IdealWidth int32
+}
+
+func reviewControl(class, caption string, style, ex uintptr, x, y, w, h, id int) uintptr {
+	hnd, _, _ := create.Call(ex, ptr(class), ptr(caption), style|wsChild|wsVisible, uintptr(x), uintptr(y), uintptr(w), uintptr(h), reviewWin, uintptr(id), instance, 0)
+	if hnd != 0 {
+		send.Call(hnd, wmSetFont, font, 1)
+	}
+	return hnd
+}
+func setReviewCheck(i int, yes bool) {
+	state := uint32(0x1000)
+	if yes {
+		state = 0x2000
+	}
+	item := lvItem{State: state, StateMask: 0xf000}
+	send.Call(reviewList, 0x102b, uintptr(i), uintptr(unsafe.Pointer(&item)))
+	runtime.KeepAlive(&item)
+}
+func getReviewCheck(i int) bool {
+	v, _, _ := send.Call(reviewList, 0x102c, uintptr(i), 0xf000)
+	return v&0xf000 == 0x2000
+}
+func reviewRange(start, end int, yes bool) {
+	for i := start; i < end; i++ {
+		setReviewCheck(i, yes)
+	}
+}
+func toggleReviewRange(start, end int) {
+	all := true
+	for i := start; i < end; i++ {
+		if !getReviewCheck(i) {
+			all = false
+			break
+		}
+	}
+	reviewRange(start, end, !all)
+}
+func reviewSelection() soundSelection {
+	var sel soundSelection
+	sel.DrumPair = getReviewCheck(0)
+	for i := 0; i < 100; i++ {
+		sel.Programs[i] = getReviewCheck(i + 1)
+		sel.Combinations[i] = getReviewCheck(i + 101)
+	}
+	return sel
+}
+func reviewInsert(i int, label string) bool {
+	item := lvItem{Mask: 1, Item: int32(i), Text: ptr(label)}
+	v, _, _ := send.Call(reviewList, 0x104d, 0, uintptr(unsafe.Pointer(&item)))
+	runtime.KeepAlive(&item)
+	return int32(v) == int32(i)
+}
+func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
+	switch m {
+	case wmCreate:
+		reviewWin = h
+		reviewControl("STATIC", reviewTitle, 0, 0, 14, 12, 660, 38, 0)
+		reviewControl("STATIC", "Choose sounds to export. All are selected initially; use Clear all to start fresh.", 0, 0, 14, 53, 660, 22, 0)
+		reviewControl("BUTTON", "Select all", wsTab, 0, 14, 80, 100, 27, 301)
+		reviewControl("BUTTON", "Clear all", wsTab, 0, 122, 80, 100, 27, 302)
+		reviewControl("BUTTON", "Toggle programs", wsTab, 0, 230, 80, 144, 27, 303)
+		reviewControl("BUTTON", "Toggle combinations", wsTab, 0, 382, 80, 176, 27, 304)
+		reviewList = reviewControl("SysListView32", "", wsTab|1|4|8, 0x200, 14, 117, 660, 405, 305)
+		if reviewList == 0 {
+			return ^uintptr(0)
+		}
+		send.Call(reviewList, 0x1036, 0x24, 0x24) // full-row selection and checkboxes
+		col := lvColumn{Mask: 6, Width: 620, Text: ptr("Original memory slot and sound name")}
+		v, _, _ := send.Call(reviewList, 0x1061, 0, uintptr(unsafe.Pointer(&col)))
+		runtime.KeepAlive(&col)
+		if int32(v) == -1 {
+			return ^uintptr(0)
+		}
+		if !reviewInsert(0, "Drum kits 1 + 2 (both together; 60 entries each)") {
+			return ^uintptr(0)
+		}
+		for i := 0; i < 100; i++ {
+			if !reviewInsert(i+1, fmt.Sprintf("Program A%02d  |  %s", i, soundName(reviewRaw, banks[2], i))) {
+				return ^uintptr(0)
+			}
+		}
+		for i := 0; i < 100; i++ {
+			if !reviewInsert(i+101, fmt.Sprintf("Combination %02d  |  %s", i, soundName(reviewRaw, banks[1], i))) {
+				return ^uintptr(0)
+			}
+		}
+		reviewRange(0, reviewRows, true)
+		reviewControl("STATIC", "22 leading + 29 trailing bytes (unverified settings) excluded. Originals unchanged.", 0, 0, 14, 530, 660, 23, 0)
+		reviewControl("STATIC", "Partial exports preserve original slots. Combinations may need matching programs/drums.", 0, 0, 14, 553, 660, 37, 0)
+		reviewControl("BUTTON", "Convert selected", wsTab, 0, 14, 596, 178, 32, 306)
+		reviewControl("BUTTON", "Skip file", wsTab, 0, 204, 596, 120, 32, 307)
+		reviewControl("BUTTON", "Cancel batch", wsTab, 0, 336, 596, 145, 32, 308)
+		return 0
+	case wmCommand:
+		switch w & 0xffff {
+		case 301:
+			reviewRange(0, reviewRows, true)
+		case 302:
+			reviewRange(0, reviewRows, false)
+		case 303:
+			toggleReviewRange(1, 101)
+		case 304:
+			toggleReviewRange(101, 201)
+		case 306:
+			sel := reviewSelection()
+			if !sel.DrumPair && countSounds(sel.Programs)+countSounds(sel.Combinations) == 0 {
+				msgbox.Call(h, ptr("Select at least one sound or drum bank."), ptr("Nothing selected"), 0x30)
+				return 0
+			}
+			np, nc := countSounds(sel.Programs), countSounds(sel.Combinations)
+			if (np > 0 && np < 100) || (nc > 0 && nc < 100) {
+				if r, _, _ := msgbox.Call(h, ptr("Partial export contains edit-mode and write commands for original slots. Back up the keyboard and do not play or change modes during transfer. Use processing confirmation if the instrument returns replies. Unselected slots are not written. Combinations may sound different without their source programs/drums. Continue?"), ptr("Selective export"), 0x34); r != 6 {
+					return 0
+				}
+			}
+			reviewResult = sel
+			reviewAction = 1
+			u.NewProc("DestroyWindow").Call(h)
+		case 307:
+			reviewAction = 0
+			u.NewProc("DestroyWindow").Call(h)
+		case 308:
+			reviewAction = 2
+			u.NewProc("DestroyWindow").Call(h)
+		}
+		return 0
+	case 0x10:
+		reviewAction = 0
+		u.NewProc("DestroyWindow").Call(h)
+		return 0
+	case wmDestroy:
+		reviewWin = 0
+		return 0
+	}
+	r, _, _ := def.Call(h, uintptr(m), w, l)
+	return r
+}
+
+var reviewResult soundSelection
+
+func reviewLegacy(path string, raw []byte, i, n int) (soundSelection, int) {
+	reviewRaw = raw
+	reviewTitle = fmt.Sprintf("File %d of %d: %s  |  %d bytes", i, n, filepath.Base(path), len(raw))
+	reviewAction = 0
+	reviewResult = soundSelection{}
+	if reviewClass == nil {
+		reviewClass = syscall.StringToUTF16Ptr("KorgX5SoundReview")
+		cursor, _, _ := u.NewProc("LoadCursorW").Call(0, 32512)
+		wc := wndclass{Proc: syscall.NewCallback(reviewProc), Instance: instance, Cursor: cursor, Background: 16, ClassName: uintptr(unsafe.Pointer(reviewClass))}
+		wc.Size = uint32(unsafe.Sizeof(wc))
+		r, _, _ := u.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&wc)))
+		if r == 0 {
+			reviewClass = nil
+			alert("Cannot register preview window.")
+			return reviewResult, 2
+		}
+	}
+	enable(mainwin, false)
+	h, _, _ := create.Call(0, uintptr(unsafe.Pointer(reviewClass)), ptr("Review Korg bank contents"), 0x00ca0000, 0x80000000, 0x80000000, 704, 680, mainwin, 0, instance, 0)
+	if h == 0 {
+		enable(mainwin, true)
+		alert("Cannot open sound selection window.")
+		return reviewResult, 2
+	}
+	u.NewProc("ShowWindow").Call(h, 5)
+	u.NewProc("UpdateWindow").Call(h)
+	var m message
+	for reviewWin != 0 {
+		r, _, _ := u.NewProc("GetMessageW").Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(r) <= 0 {
+			reviewAction = 2
+			if r == 0 {
+				u.NewProc("PostQuitMessage").Call(m.WParam)
+			}
+			break
+		}
+		if handled, _, _ := u.NewProc("IsDialogMessageW").Call(h, uintptr(unsafe.Pointer(&m))); handled == 0 {
+			u.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&m)))
+			u.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&m)))
+		}
+	}
+	enable(mainwin, true)
+	u.NewProc("SetActiveWindow").Call(mainwin)
+	reviewRaw = nil
+	return reviewResult, reviewAction
+}
+func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
+	switch m {
+	case wmCreate:
+		mainwin = h
+		control("STATIC", "Korg X5 Studio  |  Offline converter + SysEx transfer", 0, 0, 18, 12, 655, 24, 0)
+		control("BUTTON", "1. Convert original X5 / 05R banks", 7, 0, 12, 40, 655, 170, 0)
+		control("BUTTON", "Select X5 / 05R...", wsTab, 0, 26, 63, 150, 30, idChoose)
+		fileLabel = control("STATIC", "Drop .X5 / .05R files here to review", 0x1000|0x200|1, 0, 188, 63, 460, 32, 0)
+		shell.NewProc("DragAcceptFiles").Call(mainwin, 1)
+		control("STATIC", "MIDI channel:", 0, 0, 26, 108, 120, 22, 0)
+		channelBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 150, 104, 70, 250, 0)
+		for i := 1; i <= 16; i++ {
+			send.Call(channelBox, 0x143, 0, ptr(fmt.Sprint(i)))
+		}
+		send.Call(channelBox, 0x14e, 0, 0)
+		control("STATIC", "Review all 100 programs, 100 combinations and the drum bank before export.", 0, 0, 26, 140, 620, 24, 0)
+		control("BUTTON", "Review and convert", wsTab, 0, 26, 171, 205, 28, idConvert)
+		control("STATIC", "30,891-byte layout; no Global or Multi settings.", 0, 0, 244, 177, 405, 20, 0)
+		setupMidiUI()
+		control("STATIC", "Activity / results", 0, 0, 18, 508, 630, 22, 0)
+		results = control("EDIT", "Select a conversion or MIDI transfer. Back up your instrument before sending.", wsTab|0x4|0x40|0x800|0x200000, 0x200, 18, 532, 642, 142, 0)
+		control("STATIC", "v0.8 | Windows 64-bit | Offline | Drop X5 / 05R files to review; Korg confirmation supported.", 0, 0, 18, 682, 655, 32, 0)
+		refreshPorts()
+		if diagFile == nil {
+			alert("Diagnostic log could not be opened: " + diagError)
+		} else {
+			logLine("Diagnostic log: %s", diagPath)
+		}
+		return 0
+	case 0x233: // WM_DROPFILES
+		onDrop(w)
+		return 0
+	case wmCommand:
+		if previewActive {
+			return 0
+		}
+		switch w & 0xffff {
+		case idChoose:
+			if !busy() {
+				choose()
+			}
+		case idConvert:
+			if !busy() {
+				run()
+			}
+		case idRefresh:
+			if !busy() {
+				refreshPorts()
+			}
+		case idSend:
+			if !busy() {
+				startSend()
+			}
+		case idReceive:
+			if !busy() {
+				startReceive()
+			}
+		case idStop:
+			stopTransfer()
+		case idOpenLog:
+			openLogFolder()
+		case idSave:
+			if !busy() {
+				saveCapture()
+			}
+		}
+		return 0
+	case 0x3c1, 0x3c2, 0x3c7, 0x3c8:
+		diag("MIDI callback %s handle=0x%X param=0x%X", callbackName(m), w, l)
+		return 0
+	case 0x3c4, 0x3c6:
+		diag("MIDI callback %s handle=0x%X header=0x%X", callbackName(m), w, l)
+		onInput(m, w, l)
+		return 0
+	case 0x3c9:
+		diag("MIDI callback %s handle=0x%X header=0x%X", callbackName(m), w, l)
+		onOutput(w, l)
+		return 0
+	case 0x113:
+		onTimer(w)
+		return 0
+	case 0x10:
+		if previewActive {
+			return 0
+		}
+		if captureReady && !busy() && !confirm("Close without saving the received SysEx data?") {
+			return 0
+		}
+		if busy() {
+			alert("Stop the current transfer before closing.")
+			return 0
+		}
+	case wmDestroy:
+		shell.NewProc("DragAcceptFiles").Call(h, 0)
+		diag("Window destroyed")
+		u.NewProc("PostQuitMessage").Call(0)
+		return 0
+	}
+	a, _, _ := def.Call(h, uintptr(m), w, l)
+	return a
+}
+func main() {
+	runtime.LockOSThread()
+	initDiag()
+	defer func() {
+		if r := recover(); r != nil {
+			diag("PANIC: %v", r)
+			if diagFile != nil {
+				diagFile.Close()
+			}
+			panic(r)
+		}
+		diag("Application exit")
+		if diagFile != nil {
+			diagFile.Close()
+		}
+	}()
+	// Register the native up-down window class before constructing the UI.
+	icc := struct{ Size, Classes uint32 }{8, 0x11} // ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES
+	ok, _, _ := syscall.NewLazyDLL("comctl32.dll").NewProc("InitCommonControlsEx").Call(uintptr(unsafe.Pointer(&icc)))
+	runtime.KeepAlive(&icc)
+	if ok == 0 {
+		diag("InitCommonControlsEx failed for up-down control")
+	}
+	instance, _, _ = k.NewProc("GetModuleHandleW").Call(0)
+	font, _, _ = g.NewProc("GetStockObject").Call(17)
+	cursor, _, _ := u.NewProc("LoadCursorW").Call(0, 32512)
+	ico, _, _ := u.NewProc("LoadIconW").Call(0, 32512)
+	name := syscall.StringToUTF16Ptr("KorgX5ConverterWindow")
+	wc := wndclass{Proc: syscall.NewCallback(wndproc), Instance: instance, Icon: ico, Cursor: cursor, Background: 16, ClassName: uintptr(unsafe.Pointer(name)), IconSmall: ico}
+	wc.Size = uint32(unsafe.Sizeof(wc))
+	a, _, _ := u.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&wc)))
+	if a == 0 {
+		alert("Could not register application window.")
+		return
+	}
+	h, _, _ := create.Call(0, uintptr(unsafe.Pointer(name)), ptr("Korg X5 Studio v0.8"), 0x00ca0000, 0x80000000, 0x80000000, 700, 768, 0, 0, instance, 0)
+	runtime.KeepAlive(name)
+	if h == 0 {
+		alert("Could not create application window.")
+		return
+	}
+	u.NewProc("ShowWindow").Call(h, 5)
+	u.NewProc("UpdateWindow").Call(h)
+	var m message
+	for {
+		r, _, _ := u.NewProc("GetMessageW").Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(r) <= 0 {
+			break
+		}
+		handled, _, _ := u.NewProc("IsDialogMessageW").Call(h, uintptr(unsafe.Pointer(&m)))
+		if handled == 0 {
+			u.NewProc("TranslateMessage").Call(uintptr(unsafe.Pointer(&m)))
+			u.NewProc("DispatchMessageW").Call(uintptr(unsafe.Pointer(&m)))
+		}
+	}
+}
+
+// A .syx file is a concatenation of complete SysEx messages. No implicit editing.
+const (
+	idRefresh   = 201
+	idSend      = 202
+	idReceive   = 203
+	idStop      = 204
+	idSave      = 205
+	idDelaySpin = 206
+	idOpenLog   = 208
+)
+
+var mm = syscall.NewLazyDLL("winmm.dll")
+var inBox, outBox, delayBox, sendButton, receiveButton, stopButton, saveButton, refreshButton uintptr
+var delaySpin uintptr
+var delaySpinReady bool
+var inIDs, outIDs []uintptr
+var hIn, hOut uintptr
+var inBuffers map[uintptr]bool // true while queued to the driver
+var capture []byte
+var captureBad, captureStopping, captureReady bool
+var outMessages [][]byte
+var outIndex, outBytes int
+var outHeader uintptr
+var outStopping, outSubmitted bool
+var sendDelay time.Duration
+var transferLog strings.Builder
+var transferLocked bool // unsafe driver state: require closing and restarting, never reuse native buffers
+var inDeadline time.Time
+var ackCheck uintptr
+var ackMode bool
+var gate processingGate
+var ackBytes []byte
+var confirmedCount int
+var ackDeadline time.Time
+
+type midiHeader struct {
+	Data             uintptr
+	Length, Recorded uint32
+	User             uintptr
+	Flags            uint32
+	Next, Reserved   uintptr
+	Offset           uint32
+	ReservedArray    [8]uintptr
+}
+
+func hdr(p uintptr) *midiHeader     { return (*midiHeader)(unsafe.Pointer(p)) }
+func nativeAlloc(n uintptr) uintptr { p, _, _ := k.NewProc("GlobalAlloc").Call(0x40, n); return p }
+func nativeFree(p uintptr) {
+	if p != 0 {
+		k.NewProc("GlobalFree").Call(p)
+	}
+}
+func newHeader(n int) uintptr {
+	p := nativeAlloc(unsafe.Sizeof(midiHeader{}))
+	if p == 0 {
+		return 0
+	}
+	q := nativeAlloc(uintptr(n))
+	if q == 0 {
+		nativeFree(p)
+		return 0
+	}
+	hdr(p).Data = q
+	hdr(p).Length = uint32(n)
+	return p
+}
+func freeHeader(p uintptr) { nativeFree(hdr(p).Data); nativeFree(p) }
+func nativeData(p uintptr, n int) []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(hdr(p).Data)), n)
+}
+func midiCall(name string, args ...uintptr) error {
+	diag("API begin %s args=%#x", name, args)
+	start := time.Now()
+	r, _, _ := mm.NewProc(name).Call(args...)
+	elapsed := time.Since(start)
+	if r != 0 {
+		errorText := midiErrorText(name, r)
+		diag("API end %s result=%d (0x%X) elapsed=%s error=%q", name, r, r, elapsed, errorText)
+		return fmt.Errorf("%s: Windows MIDI error %d (%s)", name, r, errorText)
+	}
+	diag("API end %s result=0 elapsed=%s", name, elapsed)
+	return nil
+}
+func openMidi(name string, id uintptr) (uintptr, error) {
+	p := nativeAlloc(unsafe.Sizeof(uintptr(0)))
+	if p == 0 {
+		return 0, fmt.Errorf("Memory allocation failed")
+	}
+	defer nativeFree(p)
+	if e := midiCall(name, p, id, mainwin, 0, 0x10000); e != nil {
+		return 0, e
+	}
+	h := *(*uintptr)(unsafe.Pointer(p))
+	diag("Opened %s port_id=%d handle=0x%X callback_window=0x%X", name, id, h, mainwin)
+	return h, nil
+}
+func headerCall(name string, h, p uintptr) error {
+	diag("Header before %s ptr=0x%X data=0x%X length=%d recorded=%d flags=0x%X size=%d", name, p, hdr(p).Data, hdr(p).Length, hdr(p).Recorded, hdr(p).Flags, unsafe.Sizeof(midiHeader{}))
+	e := midiCall(name, h, p, unsafe.Sizeof(midiHeader{}))
+	diag("Header after %s ptr=0x%X length=%d recorded=%d flags=0x%X", name, p, hdr(p).Length, hdr(p).Recorded, hdr(p).Flags)
+	return e
+}
+func logLine(f string, args ...any) {
+	diag(f, args...)
+	if transferLog.Len() > 24000 {
+		transferLog.Reset()
+		transferLog.WriteString("Earlier activity omitted.\r\n")
+	}
+	fmt.Fprintf(&transferLog, f+"\r\n", args...)
+	text(results, transferLog.String())
+	send.Call(results, 0xb1, ^uintptr(0), ^uintptr(0))
+	send.Call(results, 0xb7, 0, 0)
+}
+func resetLog()  { transferLog.Reset(); diag("--- New activity ---") }
+func busy() bool { return hIn != 0 || hOut != 0 }
+func enable(h uintptr, on bool) {
+	v := uintptr(0)
+	if on {
+		v = 1
+	}
+	u.NewProc("EnableWindow").Call(h, v)
+}
+func updateButtons() {
+	idle := !busy() && !transferLocked
+	enable(sendButton, idle && len(outIDs) > 0)
+	enable(receiveButton, idle && len(inIDs) > 0)
+	enable(refreshButton, idle)
+	enable(inBox, idle)
+	enable(outBox, idle)
+	enable(delayBox, idle)
+	enable(delaySpin, idle && delaySpinReady)
+	enable(ackCheck, idle)
+	enable(stopButton, busy() && !captureStopping && !outStopping)
+	enable(saveButton, !busy() && captureReady)
+}
+func setupMidiUI() {
+	control("BUTTON", "2. Send and receive SysEx (.syx)", 7, 0, 12, 220, 655, 280, 0)
+	control("STATIC", "MIDI output (to keyboard):", 0, 0, 26, 247, 185, 21, 0)
+	outBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 217, 243, 305, 220, 0)
+	refreshButton = control("BUTTON", "Refresh ports", wsTab, 0, 533, 243, 120, 28, idRefresh)
+	control("STATIC", "MIDI input (from keyboard):", 0, 0, 26, 285, 185, 21, 0)
+	inBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 217, 281, 305, 220, 0)
+	control("STATIC", "Transfer Delay:", 0, 0, 26, 323, 185, 22, 0)
+	delayBox = control("EDIT", "250", wsTab|0x2000|0x80, 0x200, 217, 319, 110, 26, 0)
+	setupDelaySpin()
+	control("STATIC", "ms (10-60000)", 0, 0, 338, 323, 180, 22, 0)
+	sendButton = control("BUTTON", "Send SYX file...", wsTab, 0, 26, 360, 190, 33, idSend)
+	receiveButton = control("BUTTON", "Start receiving", wsTab, 0, 230, 360, 190, 33, idReceive)
+	stopButton = control("BUTTON", "Stop transfer", wsTab, 0, 434, 360, 190, 33, idStop)
+	saveButton = control("BUTTON", "Save received SYX...", wsTab, 0, 26, 404, 190, 33, idSave)
+	control("BUTTON", "Open log folder", wsTab, 0, 230, 404, 190, 33, idOpenLog)
+	ackCheck = control("BUTTON", "Require Korg processing confirmation (optional; both MIDI cables)", wsTab|3, 0, 26, 442, 620, 24, 209)
+	if defaultRequireConfirmation {
+		send.Call(ackCheck, 0xf1, 1, 0)
+	} else {
+		send.Call(ackCheck, 0xf1, 0, 0)
+	}
+	control("STATIC", "Receive: start capture, trigger a data dump, stop and save. Back up before sending.", 0, 0, 26, 471, 620, 24, 0)
+}
+
+// WinMM device names: both capability structures begin with MID/PID/version and 32 UTF-16 chars.
+func portNames(input bool, box uintptr) []uintptr {
+	pre := "midiOut"
+	size := uintptr(84)
+	if input {
+		pre = "midiIn"
+		size = 76
+	}
+	send.Call(box, 0x14b, 0, 0)
+	n, _, _ := mm.NewProc(pre + "GetNumDevs").Call()
+	diag("Enumerate %s: count=%d", pre, n)
+	var ids []uintptr
+	for i := uintptr(0); i < n; i++ {
+		var caps [128]byte
+		r, _, _ := mm.NewProc(pre+"GetDevCapsW").Call(i, uintptr(unsafe.Pointer(&caps[0])), size)
+		if r != 0 {
+			diag("%sGetDevCapsW id=%d result=%d", pre, i, r)
+			continue
+		}
+		name := syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&caps[8])), 32))
+		diag("Port %s id=%d name=%q caps=%x", pre, i, name, caps[:size])
+		send.Call(box, 0x143, 0, ptr(fmt.Sprintf("%s [%d]", name, i)))
+		ids = append(ids, i)
+	}
+	if len(ids) == 1 {
+		send.Call(box, 0x14e, 0, 0)
+	}
+	return ids
+}
+func refreshPorts() {
+	inIDs = portNames(true, inBox)
+	outIDs = portNames(false, outBox)
+	resetLog()
+	logLine("Found %d MIDI input(s), %d output(s). Select the correct interface in both lists.", len(inIDs), len(outIDs))
+	updateButtons()
+}
+func selectedName(box uintptr) string {
+	n, _, _ := send.Call(box, 0x147, 0, 0)
+	var b [256]uint16
+	send.Call(box, 0x148, n, uintptr(unsafe.Pointer(&b[0])))
+	return syscall.UTF16ToString(b[:])
+}
+func selectedPort(box uintptr, ids []uintptr) (uintptr, bool) {
+	n, _, _ := send.Call(box, 0x147, 0, 0)
+	if n >= uintptr(len(ids)) {
+		return 0, false
+	}
+	return ids[n], true
+}
+func setTimer(id, ms uintptr) {
+	r, _, e := u.NewProc("SetTimer").Call(mainwin, id, ms, 0)
+	diag("SetTimer id=%d ms=%d result=%d last_error=%v", id, ms, r, e)
+}
+func killTimer(id uintptr) { u.NewProc("KillTimer").Call(mainwin, id) }
+func confirm(s string) bool {
+	r, _, _ := msgbox.Call(mainwin, ptr(s), ptr("Korg X5 Studio"), 0x34|0x100)
+	return r == 6
+}
+func lockTransfer(e error) {
+	transferLocked = true
+	hIn = 0
+	hOut = 0
+	killTimer(10)
+	killTimer(11)
+	killTimer(12)
+	killTimer(13)
+	ackMode = false
+	logLine("Driver cleanup failed: %v. Close and restart the application before another transfer.", e)
+	updateButtons()
+}
+
+func readDelay() (int, error) {
+	n, _, _ := u.NewProc("GetWindowTextLengthW").Call(delayBox)
+	if n > 64 {
+		return 0, fmt.Errorf("Pause must be between 10 and 60000 milliseconds.")
+	}
+	var b [65]uint16
+	u.NewProc("GetWindowTextW").Call(delayBox, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)))
+	return parseDelay(syscall.UTF16ToString(b[:]))
+}
+
+// Use the native Windows up-down control attached to the numeric edit.
+// A single acceleration entry keeps the increment fixed at 10 ms.
+func setupDelaySpin() {
+	const (
+		udsSetBuddyInt = 0x0002
+		udsAlignRight  = 0x0004
+		udsArrowKeys   = 0x0020
+		udsNoThousands = 0x0080
+		udmSetBuddy    = 0x0469
+		udmSetAccel    = 0x046b
+		udmSetRange32  = 0x046f
+		udmSetPos32    = 0x0471
+	)
+	delaySpin = control("msctls_updown32", "", udsSetBuddyInt|udsAlignRight|udsArrowKeys|udsNoThousands, 0, 309, 319, 18, 26, idDelaySpin)
+	if delaySpin == 0 {
+		diag("Could not create native transfer delay spinner; manual input remains available")
+		alert("Could not create the transfer delay arrows. Manual input is still available.")
+		return
+	}
+	send.Call(delaySpin, udmSetBuddy, delayBox, 0)
+	send.Call(delaySpin, udmSetRange32, minDelayMS, maxDelayMS)
+	accel := struct{ Seconds, Increment uint32 }{0, 10}
+	ok, _, _ := send.Call(delaySpin, udmSetAccel, 1, uintptr(unsafe.Pointer(&accel)))
+	runtime.KeepAlive(&accel)
+	send.Call(delaySpin, udmSetPos32, 0, 250)
+	diag("Transfer delay spinner initialized: min=%d max=%d default=250 step=10 acceleration_set=%t", minDelayMS, maxDelayMS, ok != 0)
+	delaySpinReady = ok != 0
+	if !delaySpinReady {
+		enable(delaySpin, false)
+		alert("Could not configure the transfer delay step. Please use manual input.")
+	}
+}
+func startSend() {
+	diag("Send button pressed")
+	if transferLocked {
+		return
+	}
+	id, ok := selectedPort(outBox, outIDs)
+	if !ok {
+		diag("Send aborted: no output selected")
+		alert("Select a MIDI output first.")
+		return
+	}
+	delayMS, delayErr := readDelay()
+	if delayErr != nil {
+		diag("Send aborted: invalid delay: %v", delayErr)
+		alert(delayErr.Error())
+		return
+	}
+	paths := chooseFiles("syx", "Select a SysEx file to send", false)
+	if len(paths) != 1 {
+		diag("Send cancelled at file selection")
+		return
+	}
+	info, e := os.Stat(paths[0])
+	if e != nil || info.Size() > maxTransfer {
+		diag("Send aborted: stat error=%v or oversized file", e)
+		alert("Cannot read file or exceeds 16 MiB limit.")
+		return
+	}
+	raw, e := os.ReadFile(paths[0])
+	if e != nil {
+		alert(e.Error())
+		return
+	}
+	diag("File selected name=%q bytes=%d sha256=%x output=%q port_id=%d delay_ms=%d", filepath.Base(paths[0]), len(raw), sha256.Sum256(raw), selectedName(outBox), id, delayMS)
+	messages, e := splitSysEx(raw)
+	if e != nil {
+		diag("Send aborted: invalid SysEx: %v", e)
+		alert(e.Error())
+		return
+	}
+	check, _, _ := send.Call(ackCheck, 0xf0, 0, 0)
+	verify := check == 1
+	var inputID uintptr
+	if verify {
+		var found bool
+		inputID, found = selectedPort(inBox, inIDs)
+		if !found {
+			alert("Select the MIDI input from your Korg for processing confirmation.")
+			return
+		}
+		for i, m := range messages {
+			if expectedAck(m) == 0 {
+				alert(fmt.Sprintf("Message %d does not have a documented Korg processing confirmation. To send unchanged without verification, explicitly uncheck the confirmation option.", i+1))
+				return
+			}
+		}
+	}
+	verifyNote := "Korg confirmation is OFF. Transfer proceeds after Windows completes each message and the configured delay. Instrument acceptance is NOT verified."
+	if verify {
+		verifyNote = "Korg confirmation is ON. Transfer stops on a missing or rejected expected reply."
+	}
+	if !confirm(fmt.Sprintf("Send %s (%d bytes, %d messages) to %s?\n\nThis may overwrite sounds and other settings on the selected MIDI device. Make a backup first. The file is sent unchanged, including its original MIDI channel and commands.\n\n%s", filepath.Base(paths[0]), len(raw), len(messages), selectedName(outBox), verifyNote)) {
+		return
+	}
+	resetLog()
+	diag("Send confirmed: %d messages; strict Korg confirmation=%t", len(messages), verify)
+	for i, m := range messages {
+		diag("File message %d/%d %s", i+1, len(messages), messageSummary(m))
+	}
+	sendDelay = time.Duration(delayMS) * time.Millisecond
+	h, e := openMidi("midiOutOpen", id)
+	if e != nil {
+		logLine("%v", e)
+		return
+	}
+	hOut = h
+	ackMode = verify
+	confirmedCount = 0
+	gate = processingGate{}
+	ackBytes = nil
+	if ackMode {
+		if e := startAckInput(inputID); e != nil {
+			logLine("Cannot start confirmation input: %v. Nothing sent.", e)
+			finishOutput()
+			return
+		}
+		logLine("Korg processing confirmation enabled: %s", selectedName(inBox))
+	} else {
+		logLine("Confirmation disabled: driver delivery only; acceptance cannot be verified.")
+	}
+	outMessages = messages
+	outIndex = 0
+	outBytes = 0
+	outStopping = false
+	logLine("Sending %s: %d messages, %d bytes; pause %d ms.", filepath.Base(paths[0]), len(messages), len(raw), delayMS)
+	updateButtons()
+	sendNext()
+}
+func sendNext() {
+	if hOut == 0 || outStopping {
+		return
+	}
+	if outIndex == len(outMessages) {
+		if ackMode {
+			logLine("Finished: Korg confirmed processing of %d/%d messages (%d bytes).", confirmedCount, len(outMessages), outBytes)
+		} else {
+			logLine("Finished: %d messages, %d bytes submitted to the MIDI driver. Instrument acceptance UNVERIFIED.", outIndex, outBytes)
+		}
+		finishOutput()
+		return
+	}
+	m := outMessages[outIndex]
+	if ackMode {
+		gate = processingGate{channel: m[2], expected: expectedAck(m)}
+		ackBytes = nil
+	}
+	diag("Begin output message %d/%d %s", outIndex+1, len(outMessages), messageSummary(m))
+	p := newHeader(len(m))
+	if p == 0 {
+		logLine("Memory allocation failed.")
+		finishOutput()
+		return
+	}
+	copy(nativeData(p, len(m)), m)
+	if e := headerCall("midiOutPrepareHeader", hOut, p); e != nil {
+		freeHeader(p)
+		logLine("%v", e)
+		finishOutput()
+		return
+	}
+	outHeader = p
+	outSubmitted = false
+	if e := headerCall("midiOutLongMsg", hOut, p); e != nil {
+		logLine("%v", e)
+		stopOutput()
+		return
+	}
+	outSubmitted = true
+	diag("midiOutLongMsg accepted by API; waiting for MM_MOM_DONE; Korg confirmation enabled=%t", ackMode)
+	// Physical DIN MIDI runs at 3125 bytes/sec; generous deadline for slow drivers.
+	ms := uintptr(10000 + len(m)*2)
+	setTimer(10, ms)
+	logLine("Queued message %d/%d (%d bytes).", outIndex+1, len(outMessages), len(m))
+}
+func onOutput(h, p uintptr) {
+	if hOut == 0 || h != hOut || p != outHeader || p == 0 {
+		diag("Ignoring unmatched output callback: expected handle=0x%X header=0x%X", hOut, outHeader)
+		return
+	}
+	diag("Output done message=%d flags=0x%X length=%d", outIndex+1, hdr(p).Flags, hdr(p).Length)
+	killTimer(10)
+	if e := headerCall("midiOutUnprepareHeader", hOut, p); e != nil {
+		lockTransfer(e)
+		return
+	}
+	freeHeader(p)
+	outHeader = 0
+	if outStopping {
+		finishOutput()
+		return
+	}
+	outBytes += len(outMessages[outIndex])
+	diag("Completed driver buffer %d; cumulative bytes=%d", outIndex+1, outBytes)
+	if requiresInstrumentReply(ackMode, gate.expected) {
+		gate.driverDone = true
+		if gate.ready() {
+			advanceOutput()
+		} else {
+			logLine("PROCESSING: waiting for Korg confirmation of message %d/%d...", outIndex+1, len(outMessages))
+			ackDeadline = time.Now().Add(15 * time.Second)
+			setTimer(13, 15000)
+		}
+	} else {
+		advanceOutput()
+	}
+}
+func advanceOutput() {
+	killTimer(13)
+	if requiresInstrumentReply(ackMode, gate.expected) {
+		confirmedCount++
+		logLine("Korg confirmed message %d/%d (0x%02X).", outIndex+1, len(outMessages), gate.expected)
+		gate = processingGate{}
+	}
+	outIndex++
+	if outIndex == len(outMessages) {
+		sendNext()
+	} else {
+		setTimer(11, uintptr(sendDelay/time.Millisecond))
+	}
+}
+func startAckInput(id uintptr) error {
+	h, e := openMidi("midiInOpen", id)
+	if e != nil {
+		return e
+	}
+	hIn = h
+	captureStopping = false
+	inBuffers = make(map[uintptr]bool)
+	for i := 0; i < 4; i++ {
+		p := newHeader(65536)
+		if p == 0 {
+			return fmt.Errorf("Memory allocation failed")
+		}
+		if e := headerCall("midiInPrepareHeader", hIn, p); e != nil {
+			freeHeader(p)
+			return e
+		}
+		inBuffers[p] = false
+		if e := headerCall("midiInAddBuffer", hIn, p); e != nil {
+			return e
+		}
+		inBuffers[p] = true
+	}
+	return midiCall("midiInStart", hIn)
+}
+func processAckBytes(data []byte) {
+	for _, b := range data {
+		if b == 0xf0 {
+			ackBytes = append(ackBytes[:0], b)
+			continue
+		}
+		if len(ackBytes) == 0 {
+			continue
+		}
+		if b >= 0xf8 {
+			continue
+		} // real-time bytes are not part of SysEx
+		ackBytes = append(ackBytes, b)
+		if b == 0xf7 {
+			diag("Instrument reply %s", messageSummary(ackBytes))
+			if !outStopping && outSubmitted && gate.accept(ackBytes) {
+				if gate.failure != 0 {
+					logLine("Korg rejected message %d (0x%02X). Transfer stopped.", outIndex+1, gate.failure)
+					stopOutput()
+				} else if gate.ready() {
+					advanceOutput()
+				}
+			}
+			ackBytes = nil
+		} else if len(ackBytes) > 65536 || b >= 0x80 {
+			ackBytes = nil
+		}
+	}
+}
+func stopOutput() {
+	if hOut == 0 || outStopping {
+		return
+	}
+	outStopping = true
+	killTimer(10)
+	killTimer(11)
+	killTimer(13)
+	logLine("Transfer stopped or failed. Partial data may already have reached the instrument.")
+	updateButtons()
+	if outHeader == 0 {
+		finishOutput()
+		return
+	}
+	if e := midiCall("midiOutReset", hOut); e != nil {
+		lockTransfer(e)
+		return
+	}
+	// Reset returns outstanding buffers. A failed submission may not generate a callback.
+	if !outSubmitted {
+		if e := headerCall("midiOutUnprepareHeader", hOut, outHeader); e == nil {
+			freeHeader(outHeader)
+			outHeader = 0
+			finishOutput()
+			return
+		}
+	}
+	setTimer(10, 5000)
+}
+func finishOutput() {
+	killTimer(10)
+	killTimer(11)
+	killTimer(13)
+	if hOut != 0 {
+		if e := midiCall("midiOutClose", hOut); e != nil {
+			lockTransfer(e)
+			return
+		}
+	}
+	hOut = 0
+	outMessages = nil
+	outStopping = false
+	gate = processingGate{}
+	if ackMode {
+		if hIn != 0 {
+			stopInput()
+		} else {
+			ackMode = false
+		}
+	}
+	updateButtons()
+}
+func startReceive() {
+	diag("Receive button pressed")
+	if transferLocked {
+		return
+	}
+	id, ok := selectedPort(inBox, inIDs)
+	if !ok {
+		alert("Select a MIDI input first.")
+		return
+	}
+	if captureReady && !confirm("Discard the previous unsaved capture and start a new one?") {
+		return
+	}
+	resetLog()
+	diag("Receive selected port=%q id=%d", selectedName(inBox), id)
+	h, e := openMidi("midiInOpen", id)
+	if e != nil {
+		logLine("%v", e)
+		return
+	}
+	hIn = h
+	capture = nil
+	captureBad = false
+	captureStopping = false
+	captureReady = false
+	inBuffers = make(map[uintptr]bool)
+	for i := 0; i < 8; i++ {
+		p := newHeader(65536)
+		if p == 0 {
+			captureBad = true
+			logLine("Memory allocation failed.")
+			stopInput()
+			return
+		}
+		if e := headerCall("midiInPrepareHeader", hIn, p); e != nil {
+			freeHeader(p)
+			captureBad = true
+			logLine("%v", e)
+			stopInput()
+			return
+		}
+		inBuffers[p] = false
+		if e := headerCall("midiInAddBuffer", hIn, p); e != nil {
+			captureBad = true
+			logLine("%v", e)
+			stopInput()
+			return
+		}
+		inBuffers[p] = true
+	}
+	if e := midiCall("midiInStart", hIn); e != nil {
+		captureBad = true
+		logLine("%v", e)
+		stopInput()
+		return
+	}
+	logLine("Listening. Initiate the data dump on the Korg. Wait for the keyboard to finish, then Stop transfer.")
+	updateButtons()
+}
+func onInput(m uint32, h, p uintptr) {
+	if hIn == 0 || h != hIn || !inBuffers[p] {
+		return
+	}
+	inBuffers[p] = false
+	if ackMode {
+		// Requeue before processing replies; processing may close/reset the input.
+		n := int(hdr(p).Recorded)
+		var data []byte
+		bad := m == 0x3c6 || n > int(hdr(p).Length)
+		if !bad && n > 0 {
+			data = append(data, nativeData(p, n)...)
+		}
+		if captureStopping {
+			finishInputIfReady()
+			return
+		}
+		if bad {
+			logLine("Invalid confirmation input buffer; stopping transfer.")
+			stopOutput()
+			return
+		}
+		hdr(p).Recorded = 0
+		if e := headerCall("midiInAddBuffer", hIn, p); e != nil {
+			logLine("Confirmation input error: %v", e)
+			stopOutput()
+			return
+		}
+		inBuffers[p] = true
+		processAckBytes(data)
+		return
+	}
+	if m == 0x3c6 {
+		captureBad = true
+		logLine("Driver reported malformed SysEx data. Capture cannot be saved as a valid backup.")
+	}
+	n := int(hdr(p).Recorded)
+	if n > int(hdr(p).Length) || n+len(capture) > maxTransfer {
+		captureBad = true
+		logLine("Capture exceeded buffer or file limit.")
+	} else if n > 0 && !captureBad {
+		capture = append(capture, nativeData(p, n)...)
+		logLine("Received %d bytes (%d total).", n, len(capture))
+	}
+	if captureStopping {
+		finishInputIfReady()
+		return
+	}
+	if captureBad {
+		stopInput()
+		return
+	}
+	hdr(p).Recorded = 0
+	if e := headerCall("midiInAddBuffer", hIn, p); e != nil {
+		captureBad = true
+		logLine("%v", e)
+		stopInput()
+		return
+	}
+	inBuffers[p] = true
+}
+func stopInput() {
+	if hIn == 0 || captureStopping {
+		return
+	}
+	captureStopping = true
+	updateButtons()
+	if ackMode {
+		diag("Closing processing confirmation input")
+	} else {
+		logLine("Stopping capture...")
+	}
+	if e := midiCall("midiInReset", hIn); e != nil {
+		captureBad = true
+		lockTransfer(e)
+		return
+	}
+	inDeadline = time.Now().Add(8 * time.Second)
+	setTimer(12, 500)
+	finishInputIfReady()
+}
+func finishInputIfReady() {
+	if !captureStopping || hIn == 0 {
+		return
+	}
+	for _, queued := range inBuffers {
+		if queued {
+			return
+		}
+	}
+	killTimer(12)
+	for p := range inBuffers {
+		if e := headerCall("midiInUnprepareHeader", hIn, p); e != nil {
+			captureBad = true
+			lockTransfer(e)
+			return
+		}
+		freeHeader(p)
+		delete(inBuffers, p)
+	}
+	if e := midiCall("midiInClose", hIn); e != nil {
+		captureBad = true
+		lockTransfer(e)
+		return
+	}
+	hIn = 0
+	captureStopping = false
+	if ackMode {
+		ackMode = false
+		ackBytes = nil
+		updateButtons()
+		return
+	}
+	if !captureBad {
+		messages, e := splitSysEx(capture)
+		if e != nil {
+			logLine("Cannot save: %v", e)
+		} else {
+			captureReady = true
+			logLine("Capture ready: %d complete SysEx messages, %d bytes. Click Save received SYX.", len(messages), len(capture))
+			logLine("Framing verified; completeness of the instrument's entire memory is not guaranteed.")
+		}
+	}
+	updateButtons()
+}
+func stopTransfer() {
+	diag("Stop requested")
+	if hOut != 0 {
+		stopOutput()
+	} else if hIn != 0 {
+		stopInput()
+	}
+}
+func onTimer(id uintptr) {
+	diag("Timer fired id=%d", id)
+	switch id {
+	case 10:
+		killTimer(10)
+		if hOut != 0 {
+			if outStopping {
+				lockTransfer(fmt.Errorf("Timed out waiting for output buffer return"))
+			} else {
+				logLine("Timed out waiting for driver completion.")
+				stopOutput()
+			}
+		}
+	case 11:
+		killTimer(11)
+		sendNext()
+	case 13:
+		killTimer(13)
+		if ackMode && hOut != 0 && gate.driverDone && !gate.ready() {
+			if left := time.Until(ackDeadline); left > 0 {
+				setTimer(13, uintptr(left/time.Millisecond)+1)
+				return
+			}
+			logLine("No Korg reply 0x%02X for message %d/%d (command 0x%02X) within 15 seconds. Strict mode stopped transfer; remaining messages not sent. To send without waiting, uncheck Require Korg processing confirmation and retry only after checking the instrument state.", gate.expected, outIndex+1, len(outMessages), outMessages[outIndex][4])
+			stopOutput()
+		}
+	case 12:
+		if time.Now().After(inDeadline) {
+			captureBad = true
+			lockTransfer(fmt.Errorf("Timed out waiting for input buffer return"))
+		}
+	}
+}
+func saveCapture() {
+	if !captureReady || busy() {
+		return
+	}
+	if _, e := splitSysEx(capture); e != nil {
+		alert(e.Error())
+		return
+	}
+	buf := make([]uint16, 32768)
+	copy(buf, syscall.StringToUTF16("Korg-backup-"+time.Now().Format("20060102-150405")+".syx"))
+	filter := append(syscall.StringToUTF16("SysEx files (*.syx)"), syscall.StringToUTF16("*.syx")...)
+	filter = append(filter, 0)
+	f := ofn{Owner: mainwin, Filter: uintptr(unsafe.Pointer(&filter[0])), FilterIndex: 1, File: uintptr(unsafe.Pointer(&buf[0])), MaxFile: uint32(len(buf)), Title: ptr("Save received SysEx backup"), DefExt: ptr("syx"), Flags: 0x80000 | 0x800 | 0x8 | 0x4}
+	f.Size = uint32(unsafe.Sizeof(f))
+	ok, _, _ := d.NewProc("GetSaveFileNameW").Call(uintptr(unsafe.Pointer(&f)))
+	runtime.KeepAlive(buf)
+	runtime.KeepAlive(filter)
+	if ok == 0 {
+		return
+	}
+	name := syscall.UTF16ToString(buf)
+	if !strings.EqualFold(filepath.Ext(name), ".syx") {
+		name += ".syx"
+	}
+	file, e := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
+	if e != nil {
+		alert("Cannot save; existing files are never overwritten. " + e.Error())
+		return
+	}
+	n, e := file.Write(capture)
+	ce := file.Close()
+	if e == nil {
+		e = ce
+	}
+	if e != nil || n != len(capture) {
+		os.Remove(name)
+		alert("Could not save complete backup.")
+		return
+	}
+	logLine("Saved %s (%d bytes).", name, len(capture))
+	captureReady = false
+	updateButtons()
+}
+
+var diagFile *os.File
+var diagPath, diagError string
+var diagStart time.Time
+
+func initDiag() {
+	diagStart = time.Now()
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		h, e := os.UserHomeDir()
+		if e != nil {
+			diagError = e.Error()
+			return
+		}
+		base = filepath.Join(h, "AppData", "Local")
+	}
+	folder := filepath.Join(base, "KorgX5Studio", "Logs")
+	if e := os.MkdirAll(folder, 0700); e != nil {
+		diagError = e.Error()
+		return
+	}
+	diagPath = filepath.Join(folder, fmt.Sprintf("Korg-X5-Studio-%s-%d.log", time.Now().Format("20060102-150405.000"), os.Getpid()))
+	f, e := os.OpenFile(diagPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		diagError = e.Error()
+		return
+	}
+	diagFile = f
+	diag("Korg X5 Studio v0.8 | %s/%s | %s | pid=%d | MIDIHDR size=%d", runtime.GOOS, runtime.GOARCH, runtime.Version(), os.Getpid(), unsafe.Sizeof(midiHeader{}))
+	var ver struct {
+		Size, Major, Minor, Build, Platform uint32
+		CSD                                 [128]uint16
+	}
+	ver.Size = uint32(unsafe.Sizeof(ver))
+	r, _, _ := syscall.NewLazyDLL("ntdll.dll").NewProc("RtlGetVersion").Call(uintptr(unsafe.Pointer(&ver)))
+	if r == 0 {
+		diag("Windows version %d.%d build %d", ver.Major, ver.Minor, ver.Build)
+	} else {
+		diag("RtlGetVersion status=0x%X", r)
+	}
+}
+func diag(f string, args ...any) {
+	if diagFile == nil {
+		return
+	}
+	line := fmt.Sprintf(f, args...)
+	_, e := fmt.Fprintf(diagFile, "%s +%dms %s\r\n", time.Now().Format("2006-01-02 15:04:05.000 -07:00"), time.Since(diagStart).Milliseconds(), line)
+	if e != nil {
+		diagError = e.Error()
+		diagFile.Close()
+		diagFile = nil
+		return
+	}
+	if e = diagFile.Sync(); e != nil {
+		diagError = e.Error()
+		diagFile.Close()
+		diagFile = nil
+	}
+}
+func openLogFolder() {
+	if diagPath == "" || diagFile == nil {
+		alert("Log unavailable: " + diagError)
+		return
+	}
+	diag("Open log folder requested")
+	r, _, _ := syscall.NewLazyDLL("shell32.dll").NewProc("ShellExecuteW").Call(mainwin, ptr("open"), ptr(filepath.Dir(diagPath)), 0, 0, 1)
+	if r <= 32 {
+		alert(fmt.Sprintf("Cannot open log folder (code %d): %s", r, filepath.Dir(diagPath)))
+	}
+}
+func midiErrorText(name string, r uintptr) string {
+	proc := "midiOutGetErrorTextW"
+	if strings.HasPrefix(name, "midiIn") {
+		proc = "midiInGetErrorTextW"
+	}
+	var buf [256]uint16
+	ret, _, _ := mm.NewProc(proc).Call(r, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if ret != 0 {
+		return fmt.Sprintf("error text unavailable: %d", ret)
+	}
+	return syscall.UTF16ToString(buf[:])
+}
+func callbackName(m uint32) string {
+	switch m {
+	case 0x3c1:
+		return "MM_MIM_OPEN"
+	case 0x3c2:
+		return "MM_MIM_CLOSE"
+	case 0x3c4:
+		return "MM_MIM_LONGDATA"
+	case 0x3c6:
+		return "MM_MIM_LONGERROR"
+	case 0x3c7:
+		return "MM_MOM_OPEN"
+	case 0x3c8:
+		return "MM_MOM_CLOSE"
+	case 0x3c9:
+		return "MM_MOM_DONE"
+	}
+	return fmt.Sprintf("0x%X", m)
+}
+func messageSummary(m []byte) string {
+	n := len(m)
+	h := n
+	if h > 6 {
+		h = 6
+	}
+	t := n
+	if t > 4 {
+		t = 4
+	}
+	return fmt.Sprintf("bytes=%d header=% X tail=% X sha256=%x", n, m[:h], m[n-t:], sha256.Sum256(m))
+}
