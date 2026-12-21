@@ -127,4 +127,4 @@ func buildBackup(k keyboardDump, sel backupSelection) ([]byte, error) {
 }
 
 // noReplyHelp explains the settings that stop a keyboard from answering.
-const noReplyHelp = "The keyboard did not answer. Check both MIDI cables, the selected MIDI input and output, the MIDI channel (it must match the global channel of the keyboard), and that System Exclusive is enabled (EX: ENA) in the GLOBAL mode of the keyboard."
+const noReplyHelp = "The keyboard did not answer. " + cableHelp + " Also check the selected MIDI input and output, the MIDI channel (it must match the global channel of the keyboard), and that System Exclusive is enabled (EX: ENA) in the GLOBAL mode of the keyboard."

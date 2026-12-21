@@ -27,7 +27,7 @@ var previewActive bool
 var sources []string
 var lastConvertedSYX string
 
-const appVersion = "0.9.0"
+const appVersion = "0.9.1"
 
 const (
 	idChoose  = 101
@@ -683,6 +683,10 @@ func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
 			if !busy() {
 				startBackup()
 			}
+		case idTest:
+			if !busy() {
+				startTest()
+			}
 		case idStop:
 			stopTransfer()
 		case idOpenLog:
@@ -695,6 +699,9 @@ func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
 		return 0
 	case 0x3c1, 0x3c2, 0x3c7, 0x3c8:
 		diag("MIDI callback %s handle=0x%X param=0x%X", callbackName(m), w, l)
+		return 0
+	case 0x3c3: // MM_MIM_DATA: a short message, for example a key
+		testHeard = true
 		return 0
 	case 0x3c4, 0x3c6:
 		diag("MIDI callback %s handle=0x%X header=0x%X", callbackName(m), w, l)
@@ -804,10 +811,11 @@ const (
 	idDelaySpin = 206
 	idBackup    = 207
 	idOpenLog   = 208
+	idTest      = 211
 )
 
 var mm = syscall.NewLazyDLL("winmm.dll")
-var inBox, outBox, delayBox, sendButton, receiveButton, backupButton, stopButton, saveButton, refreshButton uintptr
+var inBox, outBox, delayBox, sendButton, receiveButton, backupButton, testButton, stopButton, saveButton, refreshButton uintptr
 var delaySpin uintptr
 var delaySpinReady bool
 var inIDs, outIDs []uintptr
@@ -833,6 +841,18 @@ var gate processingGate
 var ackBytes []byte
 var confirmedCount int
 var ackDeadline time.Time
+
+// Without strict confirmation the app still listens when an input is selected. Replies never change
+// how the file is sent; they only tell at the end whether the keyboard received it.
+var replyInput bool // the input is open for replies, not for a capture
+var refusedCount int
+var outWaiting bool // everything is sent, late replies may still arrive
+
+// The connection test uses the same transport.
+var linkTest, testHeard bool
+var testChannel int
+var testReplies [2][]byte
+var onTestDone = showTest
 
 // Reading the keyboard sends one request at a time and waits for its reply, with the same
 // transport and reply input as a confirmed send.
@@ -944,6 +964,7 @@ func updateButtons() {
 	enable(sendButton, idle && len(outIDs) > 0)
 	enable(receiveButton, idle && len(inIDs) > 0)
 	enable(backupButton, idle && len(inIDs) > 0 && len(outIDs) > 0)
+	enable(testButton, idle && len(inIDs) > 0 && len(outIDs) > 0)
 	enable(refreshButton, idle)
 	enable(inBox, idle)
 	enable(outBox, idle)
@@ -961,6 +982,7 @@ func setupMidiUI() {
 	refreshButton = control("BUTTON", "Refresh ports", wsTab, 0, 533, 243, 120, 28, idRefresh)
 	control("STATIC", "MIDI input (from keyboard):", 0, 0, 26, 285, 185, 21, 0)
 	inBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 217, 281, 305, 220, 0)
+	testButton = control("BUTTON", "Test connection", wsTab, 0, 533, 281, 120, 28, idTest)
 	control("STATIC", "Transfer Delay:", 0, 0, 26, 323, 185, 22, 0)
 	delayBox = control("EDIT", "250", wsTab|0x2000|0x80, 0x200, 217, 319, 110, 26, 0)
 	setupDelaySpin()
@@ -1050,7 +1072,10 @@ func lockTransfer(e error) {
 	killTimer(12)
 	killTimer(13)
 	ackMode = false
+	replyInput = false
+	outWaiting = false
 	reading = false
+	linkTest = false
 	logLine("Driver cleanup failed: %v. Close and restart the application before another transfer.", e)
 	updateButtons()
 }
@@ -1139,11 +1164,9 @@ func startSend() {
 	}
 	check, _, _ := send.Call(ackCheck, 0xf0, 0, 0)
 	verify := check == 1
-	var inputID uintptr
+	inputID, listen := selectedPort(inBox, inIDs)
 	if verify {
-		var found bool
-		inputID, found = selectedPort(inBox, inIDs)
-		if !found {
+		if !listen {
 			alert("Select the MIDI input from your Korg for processing confirmation.")
 			return
 		}
@@ -1156,6 +1179,9 @@ func startSend() {
 	}
 	slow, _, _ := send.Call(slowCheck, 0xf0, 0, 0)
 	verifyNote := "Korg confirmation is OFF. Transfer proceeds after Windows completes each message and the configured delay. Instrument acceptance is NOT verified."
+	if listen {
+		verifyNote = "Korg confirmation is OFF. The transfer does not wait for the keyboard, but the app listens and tells you at the end if the keyboard answered."
+	}
 	if verify {
 		verifyNote = "Korg confirmation is ON. Transfer stops on a missing or rejected expected reply."
 	}
@@ -1165,11 +1191,11 @@ func startSend() {
 	if !confirm(fmt.Sprintf("Send %s (%d bytes, %d messages) to %s?\n\nThis may overwrite sounds and other settings on the selected MIDI device. Make a backup first. The file is sent unchanged, including its original MIDI channel and commands.\n\n%s", filepath.Base(paths[0]), len(raw), len(messages), selectedName(outBox), verifyNote)) {
 		return
 	}
-	beginSend(id, inputID, messages, filepath.Base(paths[0]), delayMS, verify, slow == 1)
+	beginSend(id, inputID, messages, filepath.Base(paths[0]), delayMS, verify, listen, slow == 1)
 }
 
 // beginSend starts a transfer that the user has already confirmed.
-func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int, verify, slow bool) {
+func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int, verify, listen, slow bool) {
 	resetLog()
 	diag("Send confirmed: %d messages; strict Korg confirmation=%t; slow mode=%t", len(messages), verify, slow)
 	total := 0
@@ -1186,7 +1212,8 @@ func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int,
 	}
 	hOut = h
 	ackMode = verify
-	confirmedCount = 0
+	replyInput = verify || listen
+	confirmedCount, refusedCount, outWaiting = 0, 0, false
 	gate = processingGate{}
 	ackBytes = nil
 	if ackMode {
@@ -1195,11 +1222,18 @@ func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int,
 			finishOutput()
 			return
 		}
-		if !reading {
+		if !reading && !linkTest {
 			logLine("Korg processing confirmation enabled: %s", selectedName(inBox))
 		}
+	} else if replyInput {
+		if e := openReplyInput(inputID); e != nil {
+			logLine("Cannot listen for replies: %v. Sending without them.", e)
+			replyInput = hIn != 0 // a partly opened input is closed at the end
+		} else {
+			logLine("Listening for replies: %s", selectedName(inBox))
+		}
 	} else {
-		logLine("Confirmation disabled: driver delivery only; acceptance cannot be verified.")
+		logLine("No MIDI input selected: the app cannot check if the keyboard receives the data.")
 	}
 	outMessages = messages
 	outIndex = 0
@@ -1209,6 +1243,8 @@ func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int,
 	outStopping = false
 	if reading {
 		logLine("Reading the keyboard on MIDI channel %d. Do not play or press its buttons.", readChannel)
+	} else if linkTest {
+		logLine("Testing the connection. Press a few keys on the keyboard now...")
 	} else {
 		logLine("Sending %s: %d messages, %d bytes; pause %d ms.", name, len(messages), total, delayMS)
 	}
@@ -1226,10 +1262,19 @@ func sendNext() {
 		if reading {
 			readDone = true
 			logLine("Reading finished. Nothing was changed on the keyboard.")
+		} else if linkTest {
+			readDone = true
 		} else if ackMode {
 			logLine("Finished: Korg confirmed processing of %d/%d messages (%d bytes).", confirmedCount, len(outMessages), outBytes)
 		} else {
-			logLine("Finished: %d messages, %d bytes submitted to the MIDI driver. Instrument acceptance UNVERIFIED.", outIndex, outBytes)
+			expected := expectedReplies(outMessages)
+			if replyInput && !outWaiting && confirmedCount+refusedCount < expected {
+				outWaiting = true
+				logLine("Everything is sent. Waiting for the keyboard's answer...")
+				setTimer(13, 5000)
+				return
+			}
+			logLine("Finished: %d messages, %d bytes submitted to the MIDI driver. %s", outIndex, outBytes, sendResult(replyInput, expected, confirmedCount, refusedCount))
 		}
 		finishOutput()
 		return
@@ -1240,6 +1285,8 @@ func sendNext() {
 			gate = processingGate{channel: m[2], expected: expectedAck(m)}
 			if reading {
 				gate.expected = dumpItems[outIndex].reply
+			} else if linkTest {
+				gate.expected = 0xff // any value: isTestReply decides
 			}
 			ackBytes = nil
 		}
@@ -1277,7 +1324,7 @@ func sendNext() {
 		diag("midiOutLongMsg accepted by API; waiting for MM_MOM_DONE; Korg confirmation enabled=%t", ackMode)
 		if reading {
 			logLine("Reading %s, about %d s...", dumpItems[outIndex].name, dumpItems[outIndex].wireSize()/3125+1)
-		} else {
+		} else if !linkTest {
 			logLine("Queued message %d/%d (%d bytes).", outIndex+1, len(outMessages), len(m))
 		}
 	}
@@ -1319,11 +1366,15 @@ func onOutput(h, p uintptr) {
 		if gate.ready() {
 			advanceOutput()
 		} else {
-			if !reading {
+			if !reading && !linkTest {
 				logLine("PROCESSING: waiting for Korg confirmation of message %d/%d...", outIndex+1, len(outMessages))
 			}
-			ackDeadline = time.Now().Add(15 * time.Second)
-			setTimer(13, 15000)
+			wait := 15 * time.Second
+			if linkTest {
+				wait = testStepMS * time.Millisecond
+			}
+			ackDeadline = time.Now().Add(wait)
+			setTimer(13, uintptr(wait/time.Millisecond))
 		}
 	} else {
 		advanceOutput()
@@ -1332,7 +1383,7 @@ func onOutput(h, p uintptr) {
 func advanceOutput() {
 	killTimer(13)
 	if requiresInstrumentReply(ackMode, gate.expected) {
-		if !reading {
+		if !reading && !linkTest {
 			confirmedCount++
 			logLine("Korg confirmed message %d/%d (0x%02X).", outIndex+1, len(outMessages), gate.expected)
 		}
@@ -1387,6 +1438,10 @@ func processAckBytes(data []byte) {
 			diag("Instrument reply %s", messageSummary(ackBytes))
 			if reading {
 				onReadReply(append([]byte(nil), ackBytes...))
+			} else if linkTest {
+				onTestReply(append([]byte(nil), ackBytes...))
+			} else if !ackMode {
+				onLateReply(replyStatus(ackBytes))
 			} else if !outStopping && outSubmitted && gate.accept(ackBytes) {
 				if gate.failure != 0 {
 					logLine("Korg rejected message %d (0x%02X). Transfer stopped.", outIndex+1, gate.failure)
@@ -1411,6 +1466,10 @@ func stopOutput() {
 	killTimer(13)
 	if reading {
 		logLine("Reading stopped. Nothing was changed on the keyboard and no backup was made.")
+	} else if linkTest {
+		logLine("Test stopped.")
+	} else if outWaiting {
+		logLine("Stopped waiting for the keyboard's answer. The whole file was sent.")
 	} else {
 		logLine("Transfer stopped or failed. Partial data may already have reached the instrument.")
 	}
@@ -1457,17 +1516,70 @@ func finishOutput() {
 	outMessages = nil
 	outOffset = 0
 	outStopping = false
+	outWaiting = false
 	gate = processingGate{}
-	if ackMode {
+	if replyInput || ackMode {
 		if hIn != 0 {
 			stopInput() // a finished reading continues when the input is closed
 		} else {
 			ackMode = false
+			replyInput = false
 			updateButtons()
 			endRead()
 		}
 	}
 	updateButtons()
+}
+
+// onLateReply counts the answers to a file that is sent without waiting for them.
+func onLateReply(status byte) {
+	if status == 0 || outStopping || outMessages == nil {
+		return
+	}
+	if replyRefused(status) {
+		refusedCount++
+		logLine("The keyboard refused a message (0x%02X).", status)
+	} else {
+		confirmedCount++
+		logLine("The keyboard confirmed a message (0x%02X).", status)
+	}
+	if outWaiting && confirmedCount+refusedCount >= expectedReplies(outMessages) {
+		killTimer(13)
+		sendNext()
+	}
+}
+
+func startTest() {
+	diag("Test connection button pressed")
+	if transferLocked {
+		return
+	}
+	id, ok := selectedPort(outBox, outIDs)
+	inputID, found := selectedPort(inBox, inIDs)
+	idx, _, _ := send.Call(channelBox, 0x147, 0, 0)
+	if !ok || !found || idx > 15 {
+		alert("Select the MIDI output, the MIDI input and the MIDI channel of the keyboard.")
+		return
+	}
+	beginTest(id, inputID, int(idx)+1)
+}
+func beginTest(id, inputID uintptr, ch int) {
+	linkTest, testHeard, testChannel, testReplies, readDone = true, false, ch, [2][]byte{}, false
+	beginSend(id, inputID, testRequests(ch), "requests", 250, true, true, false)
+}
+func onTestReply(m []byte) {
+	testHeard = true
+	if !outStopping && outSubmitted && gate.expected != 0 && !gate.accepted && isTestReply(outIndex, m) {
+		testReplies[outIndex] = m
+		acceptRead()
+	}
+}
+func showTest(ok bool, result string) {
+	icon := uintptr(0x30)
+	if ok {
+		icon = 0x40
+	}
+	msgbox.Call(mainwin, ptr(result), ptr("Test connection"), icon)
 }
 
 func startBackup() {
@@ -1501,7 +1613,7 @@ func startBackup() {
 // beginRead starts a reading that the user has already confirmed.
 func beginRead(id, inputID uintptr, ch int) {
 	reading, readDone, readChannel, readReplies = true, false, ch, nil
-	beginSend(id, inputID, dumpRequests(ch), "requests", 250, true, false)
+	beginSend(id, inputID, dumpRequests(ch), "requests", 250, true, true, false)
 }
 func onReadReply(m []byte) {
 	if outStopping || !outSubmitted || gate.expected == 0 || gate.accepted {
@@ -1545,6 +1657,15 @@ func readFailed(reason string) {
 
 // endRead runs when both ports are closed.
 func endRead() {
+	if linkTest {
+		linkTest = false
+		if readDone {
+			ok, result := testResult(testChannel, testReplies[0], testReplies[1], testHeard)
+			logLine("%s", result)
+			onTestDone(ok, result)
+		}
+		return
+	}
 	if !reading {
 		return
 	}
@@ -1657,7 +1778,7 @@ func onInput(m uint32, h, p uintptr) {
 		return
 	}
 	inBuffers[p] = false
-	if ackMode {
+	if replyInput {
 		// Requeue before processing replies; processing may close/reset the input.
 		n := int(hdr(p).Recorded)
 		var data []byte
@@ -1669,7 +1790,7 @@ func onInput(m uint32, h, p uintptr) {
 			finishInputIfReady()
 			return
 		}
-		if bad {
+		if bad && ackMode {
 			logLine("Invalid confirmation input buffer; stopping transfer.")
 			stopOutput()
 			return
@@ -1677,7 +1798,9 @@ func onInput(m uint32, h, p uintptr) {
 		hdr(p).Recorded = 0
 		if e := headerCall("midiInAddBuffer", hIn, p); e != nil {
 			logLine("Confirmation input error: %v", e)
-			stopOutput()
+			if ackMode {
+				stopOutput()
+			}
 			return
 		}
 		inBuffers[p] = true
@@ -1719,7 +1842,7 @@ func stopInput() {
 	}
 	captureStopping = true
 	updateButtons()
-	if ackMode {
+	if replyInput {
 		diag("Closing processing confirmation input")
 	} else {
 		logLine("Stopping capture...")
@@ -1759,8 +1882,9 @@ func finishInputIfReady() {
 	}
 	hIn = 0
 	captureStopping = false
-	if ackMode {
+	if replyInput {
 		ackMode = false
+		replyInput = false
 		ackBytes = nil
 		updateButtons()
 		endRead()
@@ -1814,9 +1938,15 @@ func onTimer(id uintptr) {
 		sendNext()
 	case 13:
 		killTimer(13)
-		if ackMode && hOut != 0 && gate.driverDone && !gate.ready() {
+		if outWaiting && hOut != 0 {
+			sendNext()
+		} else if ackMode && hOut != 0 && gate.driverDone && !gate.ready() {
 			if left := time.Until(ackDeadline); left > 0 {
 				setTimer(13, uintptr(left/time.Millisecond)+1)
+				return
+			}
+			if linkTest {
+				acceptRead() // the result names the missing answers
 				return
 			}
 			if reading {
@@ -1827,6 +1957,7 @@ func onTimer(id uintptr) {
 				return
 			}
 			logLine("No Korg reply 0x%02X for message %d/%d (command 0x%02X) within 15 seconds. Strict mode stopped transfer; remaining messages not sent. To send without waiting, uncheck Require Korg processing confirmation and retry only after checking the instrument state.", gate.expected, outIndex+1, len(outMessages), outMessages[outIndex][4])
+			logLine("%s Use Test connection to check both directions.", noReplyHelp)
 			stopOutput()
 		}
 	case 12:
