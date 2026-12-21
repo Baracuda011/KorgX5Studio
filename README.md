@@ -20,8 +20,10 @@ The apps are not signed with a paid certificate yet, so the system shows a warni
 **macOS**
 
 1. Open the ZIP and move **Korg X5 Studio** to the **Applications** folder.
-2. Open the app. macOS blocks it the first time; close the message.
-3. Go to **System Settings > Privacy & Security** (**System Preferences > Security & Privacy** on macOS 12), choose **Open Anyway**, and confirm.
+2. If System Settings is open, quit it. Then open the app. macOS blocks it the first time: choose **Done**, not **Move to Trash**.
+3. Open **System Settings > Privacy & Security** (**System Preferences > Security & Privacy** on macOS 12) and scroll down to **Security**. Next to "Korg X5 Studio was blocked", choose **Open Anyway** and confirm with an administrator password.
+
+**Open Anyway** appears only after you close the warning, and only for about an hour. If it is missing, repeat steps 2 and 3. Always extract the ZIP on the Mac itself: extracting it on Windows can break the app.
 
 Back up your keyboard before you send anything to it.
 
