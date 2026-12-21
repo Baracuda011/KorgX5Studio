@@ -22,16 +22,15 @@ var send = u.NewProc("SendMessageW")
 var create = u.NewProc("CreateWindowExW")
 var setText = u.NewProc("SetWindowTextW")
 var msgbox = u.NewProc("MessageBoxW")
-var mainwin, instance, font, fileLabel, channelBox, results uintptr
+var mainwin, instance, font, titleFont, channelBox, results uintptr
 var previewActive bool
 var sources []string
 var lastConvertedSYX string
 
-const appVersion = "0.9.1"
+const appVersion = "0.10.0"
 
 const (
 	idChoose  = 101
-	idConvert = 102
 	wmCreate  = 1
 	wmDestroy = 2
 	wmCommand = 0x111
@@ -43,11 +42,70 @@ const (
 
 func ptr(s string) uintptr     { return uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(s))) }
 func text(h uintptr, s string) { setText.Call(h, ptr(s)) }
-func alert(s string)           { msgbox.Call(mainwin, ptr(s), ptr("Korg X5 Converter"), 0x30) }
-func control(class, caption string, style, ex uintptr, x, y, w, h, id int) uintptr {
-	a, _, _ := create.Call(ex, ptr(class), ptr(caption), style|wsChild|wsVisible, uintptr(x), uintptr(y), uintptr(w), uintptr(h), mainwin, uintptr(id), instance, 0)
-	send.Call(a, wmSetFont, font, 1)
+func alert(s string)           { msgbox.Call(mainwin, ptr(s), ptr("Korg X5 Studio"), 0x30) }
+
+// Positions and sizes are written for 96 dpi. px adapts them to the screen, so the text stays sharp.
+var dpi = 96
+var hints = map[uintptr]bool{} // explanations are gray
+
+func px(v int) uintptr { return uintptr(v * dpi / 96) }
+func child(parent uintptr, class, caption string, style, ex uintptr, x, y, w, h, id int) uintptr {
+	a, _, _ := create.Call(ex, ptr(class), ptr(caption), style|wsChild|wsVisible, px(x), px(y), px(w), px(h), parent, uintptr(id), instance, 0)
+	if a != 0 {
+		send.Call(a, wmSetFont, font, 1)
+	}
 	return a
+}
+func control(class, caption string, style, ex uintptr, x, y, w, h, id int) uintptr {
+	return child(mainwin, class, caption, style, ex, x, y, w, h, id)
+}
+func hint(parent uintptr, caption string, x, y, w, h int) {
+	hints[child(parent, "STATIC", caption, 0, 0, x, y, w, h, 0)] = true
+}
+
+// setupLook reads the screen resolution once and creates the fonts.
+func setupLook() {
+	dc, _, _ := u.NewProc("GetDC").Call(0)
+	v, _, _ := g.NewProc("GetDeviceCaps").Call(dc, 88)
+	u.NewProc("ReleaseDC").Call(0, dc)
+	if v >= 96 {
+		dpi = int(v)
+	}
+	face := func(points int, weight uintptr) uintptr {
+		h, _, _ := g.NewProc("CreateFontW").Call(uintptr(-points*dpi/72), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, ptr("Segoe UI"))
+		if h == 0 {
+			h, _, _ = g.NewProc("GetStockObject").Call(17)
+		}
+		return h
+	}
+	font, titleFont = face(9, 400), face(15, 600)
+}
+
+// paintText gives labels and read-only text the white background of the window.
+func paintText(dc, control uintptr) uintptr {
+	if hints[control] {
+		g.NewProc("SetTextColor").Call(dc, 0x6a6a6a)
+	}
+	white, _, _ := u.NewProc("GetSysColor").Call(5)
+	g.NewProc("SetBkColor").Call(dc, white)
+	brush, _, _ := u.NewProc("GetSysColorBrush").Call(5)
+	return brush
+}
+
+// openWindow creates a window whose inner area has the given size.
+func openWindow(class uintptr, title string, w, h int, owner uintptr) uintptr {
+	const style = 0x00ca0000
+	area := struct{ L, T, R, B int32 }{0, 0, int32(px(w)), int32(px(h))}
+	u.NewProc("AdjustWindowRectEx").Call(uintptr(unsafe.Pointer(&area)), style, 0, 0)
+	a, _, _ := create.Call(0, class, ptr(title), style, 0x80000000, 0x80000000, uintptr(area.R-area.L), uintptr(area.B-area.T), owner, 0, instance, 0)
+	return a
+}
+func appIcon(size uintptr) uintptr {
+	h, _, _ := u.NewProc("LoadImageW").Call(instance, 1, 1, size, size, 0)
+	if h == 0 {
+		h, _, _ = u.NewProc("LoadIconW").Call(0, 32512)
+	}
+	return h
 }
 
 type wndclass struct {
@@ -295,7 +353,6 @@ func onDrop(drop uintptr) {
 		return
 	}
 	sources = paths
-	text(fileLabel, fmt.Sprintf("%d dropped file(s) - review contents", len(paths)))
 	diag("Explorer drop: %d paths", len(paths))
 	run()
 }
@@ -305,12 +362,7 @@ func choose() {
 		return
 	}
 	sources = paths
-	if len(sources) == 1 {
-		text(fileLabel, filepath.Base(sources[0]))
-	} else {
-		text(fileLabel, fmt.Sprintf("%d files selected", len(sources)))
-	}
-	text(results, "Ready. Click Review and convert to select sounds and save beside originals.")
+	run()
 }
 func run() {
 	if previewActive || busy() {
@@ -379,8 +431,29 @@ var reviewTitle string
 var reviewClass *uint16
 
 // A keyboard backup uses the same window with extra rows after the 201 sound rows.
-var reviewKeyboard bool
+var reviewKind int
 var reviewExtras []string
+
+const (
+	reviewFile = iota
+	reviewSave
+	reviewRestore
+)
+
+type reviewText struct{ hint, column, note1, note2, action, cancel, caption, partial string }
+
+var reviewTexts = []reviewText{
+	{"Choose the sounds to convert. All are selected initially; use Clear all to start fresh.", "Original memory slot and sound name",
+		"Global and Multi settings of the file are not converted. The original file is not changed.", "Sounds keep their memory slots. Combinations may need their programs and drum kits.",
+		"Convert selected", "Skip file", "Selective export", "Partial export contains edit-mode and write commands for original slots. Back up the keyboard and do not play or change modes during transfer. Use processing confirmation if the instrument returns replies. Unselected slots are not written. Combinations may sound different without their source programs/drums. Continue?"},
+	{"Choose what to save. Everything is selected initially; use Clear all to start fresh.", "Keyboard memory slot and sound name",
+		"Nothing was changed on the keyboard. The GM sounds are fixed and need no backup.", "Combinations need their programs and drum kits. For a safe backup, keep everything selected.",
+		"Save selected...", "Cancel", "Partial backup", "This backup will contain only some of the programs or combinations. When you send it back, each selected sound is written to its original slot and the others stay unchanged. Combinations may sound different without their programs and drum kits. Continue?"},
+	{"Choose what to restore. Everything is selected initially; use Clear all to start fresh.", "Memory slot and sound name in the backup",
+		"Selected items replace what is now in the same slots of the keyboard.", "Combinations need their programs and drum kits. To get the whole backup, keep everything selected.",
+		"Restore selected...", "Cancel", "Partial restore", "Only some of the programs or combinations will be restored, one by one, to their original slots. The others stay as they are now on the keyboard. Combinations may sound different without their programs and drum kits. Do not play or press buttons during the transfer. Continue?"},
+}
+
 var reviewExtraResult []bool
 
 func reviewRows() int { return 201 + len(reviewExtras) }
@@ -406,11 +479,7 @@ type lvColumn struct {
 }
 
 func reviewControl(class, caption string, style, ex uintptr, x, y, w, h, id int) uintptr {
-	hnd, _, _ := create.Call(ex, ptr(class), ptr(caption), style|wsChild|wsVisible, uintptr(x), uintptr(y), uintptr(w), uintptr(h), reviewWin, uintptr(id), instance, 0)
-	if hnd != 0 {
-		send.Call(hnd, wmSetFont, font, 1)
-	}
-	return hnd
+	return child(reviewWin, class, caption, style, ex, x, y, w, h, id)
 }
 func setReviewCheck(i int, yes bool) {
 	state := uint32(0x1000)
@@ -459,22 +528,19 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 	switch m {
 	case wmCreate:
 		reviewWin = h
-		reviewControl("STATIC", reviewTitle, 0, 0, 14, 12, 660, 38, 0)
-		hint, column := "Choose sounds to export. All are selected initially; use Clear all to start fresh.", "Original memory slot and sound name"
-		if reviewKeyboard {
-			hint, column = "Choose what to save. Everything is selected initially; use Clear all to start fresh.", "Keyboard memory slot and sound name"
-		}
-		reviewControl("STATIC", hint, 0, 0, 14, 53, 660, 22, 0)
-		reviewControl("BUTTON", "Select all", wsTab, 0, 14, 80, 100, 27, 301)
-		reviewControl("BUTTON", "Clear all", wsTab, 0, 122, 80, 100, 27, 302)
-		reviewControl("BUTTON", "Toggle programs", wsTab, 0, 230, 80, 144, 27, 303)
-		reviewControl("BUTTON", "Toggle combinations", wsTab, 0, 382, 80, 176, 27, 304)
-		reviewList = reviewControl("SysListView32", "", wsTab|1|4|8, 0x200, 14, 117, 660, 405, 305)
+		words := reviewTexts[reviewKind]
+		reviewControl("STATIC", reviewTitle, 0x4000, 0, 20, 14, 660, 20, 0) // long names are shortened
+		hint(h, words.hint, 20, 38, 660, 20)
+		reviewControl("BUTTON", "Select all", wsTab, 0, 20, 66, 110, 28, 301)
+		reviewControl("BUTTON", "Clear all", wsTab, 0, 138, 66, 110, 28, 302)
+		reviewControl("BUTTON", "Toggle programs", wsTab, 0, 256, 66, 140, 28, 303)
+		reviewControl("BUTTON", "Toggle combinations", wsTab, 0, 404, 66, 160, 28, 304)
+		reviewList = reviewControl("SysListView32", "", wsTab|1|4|8, 0x200, 20, 104, 660, 390, 305)
 		if reviewList == 0 {
 			return ^uintptr(0)
 		}
 		send.Call(reviewList, 0x1036, 0x24, 0x24) // full-row selection and checkboxes
-		col := lvColumn{Mask: 6, Width: 620, Text: ptr(column)}
+		col := lvColumn{Mask: 6, Width: int32(px(620)), Text: ptr(words.column)}
 		v, _, _ := send.Call(reviewList, 0x1061, 0, uintptr(unsafe.Pointer(&col)))
 		runtime.KeepAlive(&col)
 		if int32(v) == -1 {
@@ -499,19 +565,16 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 			}
 		}
 		reviewRange(0, reviewRows(), true)
-		if reviewKeyboard {
-			reviewControl("STATIC", "Nothing was changed on the keyboard. The GM sounds are fixed and need no backup.", 0, 0, 14, 530, 660, 23, 0)
-			reviewControl("STATIC", "Combinations need their programs and drum kits. For a safe backup, keep everything selected.", 0, 0, 14, 553, 660, 37, 0)
-			reviewControl("BUTTON", "Save selected...", wsTab, 0, 14, 596, 178, 32, 306)
-			reviewControl("BUTTON", "Cancel", wsTab, 0, 204, 596, 120, 32, 307)
-			return 0
+		hint(h, words.note1, 20, 502, 660, 20)
+		hint(h, words.note2, 20, 522, 660, 20)
+		reviewControl("BUTTON", words.action, wsTab|1, 0, 20, 552, 180, 34, 306)
+		reviewControl("BUTTON", words.cancel, wsTab, 0, 212, 552, 120, 34, 307)
+		if reviewKind == reviewFile {
+			reviewControl("BUTTON", "Cancel batch", wsTab, 0, 344, 552, 140, 34, 308)
 		}
-		reviewControl("STATIC", "22 leading + 29 trailing bytes (unverified settings) excluded. Originals unchanged.", 0, 0, 14, 530, 660, 23, 0)
-		reviewControl("STATIC", "Partial exports preserve original slots. Combinations may need matching programs/drums.", 0, 0, 14, 553, 660, 37, 0)
-		reviewControl("BUTTON", "Convert selected", wsTab, 0, 14, 596, 178, 32, 306)
-		reviewControl("BUTTON", "Skip file", wsTab, 0, 204, 596, 120, 32, 307)
-		reviewControl("BUTTON", "Cancel batch", wsTab, 0, 336, 596, 145, 32, 308)
 		return 0
+	case 0x138:
+		return paintText(w, l)
 	case wmCommand:
 		switch w & 0xffff {
 		case 301:
@@ -535,11 +598,7 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 			}
 			np, nc := countSounds(sel.Programs), countSounds(sel.Combinations)
 			if (np > 0 && np < 100) || (nc > 0 && nc < 100) {
-				warning, caption := "Partial export contains edit-mode and write commands for original slots. Back up the keyboard and do not play or change modes during transfer. Use processing confirmation if the instrument returns replies. Unselected slots are not written. Combinations may sound different without their source programs/drums. Continue?", "Selective export"
-				if reviewKeyboard {
-					warning, caption = "This backup will contain only some of the programs or combinations. When you send it back, each selected sound is written to its original slot and the others stay unchanged. Combinations may sound different without their programs and drum kits. Continue?", "Partial backup"
-				}
-				if r, _, _ := msgbox.Call(h, ptr(warning), ptr(caption), 0x34); r != 6 {
+				if r, _, _ := msgbox.Call(h, ptr(reviewTexts[reviewKind].partial), ptr(reviewTexts[reviewKind].caption), 0x34); r != 6 {
 					return 0
 				}
 			}
@@ -570,7 +629,7 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 var reviewResult soundSelection
 
 func reviewLegacy(path string, raw []byte, i, n int) (soundSelection, int) {
-	reviewKeyboard, reviewExtras = false, nil
+	reviewKind, reviewExtras = reviewFile, nil
 	return openReview(raw, fmt.Sprintf("File %d of %d: %s  |  %d bytes", i, n, filepath.Base(path), len(raw)))
 }
 
@@ -584,7 +643,7 @@ func openReview(raw []byte, title string) (soundSelection, int) {
 	if reviewClass == nil {
 		reviewClass = syscall.StringToUTF16Ptr("KorgX5SoundReview")
 		cursor, _, _ := u.NewProc("LoadCursorW").Call(0, 32512)
-		wc := wndclass{Proc: syscall.NewCallback(reviewProc), Instance: instance, Cursor: cursor, Background: 16, ClassName: uintptr(unsafe.Pointer(reviewClass))}
+		wc := wndclass{Proc: syscall.NewCallback(reviewProc), Instance: instance, Icon: appIcon(px(32)), IconSmall: appIcon(px(16)), Cursor: cursor, Background: 6, ClassName: uintptr(unsafe.Pointer(reviewClass))}
 		wc.Size = uint32(unsafe.Sizeof(wc))
 		r, _, _ := u.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&wc)))
 		if r == 0 {
@@ -594,7 +653,7 @@ func openReview(raw []byte, title string) (soundSelection, int) {
 		}
 	}
 	enable(mainwin, false)
-	h, _, _ := create.Call(0, uintptr(unsafe.Pointer(reviewClass)), ptr("Review Korg bank contents"), 0x00ca0000, 0x80000000, 0x80000000, 704, 680, mainwin, 0, instance, 0)
+	h := openWindow(uintptr(unsafe.Pointer(reviewClass)), "Choose sounds", 700, 602, mainwin)
 	if h == 0 {
 		enable(mainwin, true)
 		alert("Cannot open sound selection window.")
@@ -626,31 +685,23 @@ func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
 	switch m {
 	case wmCreate:
 		mainwin = h
-		control("STATIC", "Korg X5 Studio  |  Offline converter + SysEx transfer", 0, 0, 18, 12, 655, 24, 0)
-		control("BUTTON", "1. Convert original X5 / 05R banks", 7, 0, 12, 40, 655, 170, 0)
-		control("BUTTON", "Select X5 / 05R...", wsTab, 0, 26, 63, 150, 30, idChoose)
-		fileLabel = control("STATIC", "Drop .X5 / .05R files here to review", 0x1000|0x200|1, 0, 188, 63, 460, 32, 0)
-		shell.NewProc("DragAcceptFiles").Call(mainwin, 1)
-		control("STATIC", "MIDI channel:", 0, 0, 26, 108, 120, 22, 0)
-		channelBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 150, 104, 70, 250, 0)
-		for i := 1; i <= 16; i++ {
-			send.Call(channelBox, 0x143, 0, ptr(fmt.Sprint(i)))
-		}
-		send.Call(channelBox, 0x14e, 0, 0)
-		control("STATIC", "Review all 100 programs, 100 combinations and the drum bank before export.", 0, 0, 26, 140, 620, 24, 0)
-		control("BUTTON", "Review and convert", wsTab, 0, 26, 171, 205, 28, idConvert)
-		control("STATIC", "30,891-byte layout; no Global or Multi settings.", 0, 0, 244, 177, 405, 20, 0)
+		send.Call(control("STATIC", "Korg X5 Studio", 0, 0, 18, 8, 400, 30, 0), wmSetFont, titleFont, 1)
+		hint(h, "Back up, restore and convert the sounds of the Korg X5D. Works offline.", 20, 40, 660, 20)
 		setupMidiUI()
-		control("STATIC", "Activity / results", 0, 0, 18, 508, 630, 22, 0)
-		results = control("EDIT", "Select a conversion or MIDI transfer. Back up your instrument before sending.", wsTab|0x4|0x40|0x800|0x200000, 0x200, 18, 532, 642, 142, 0)
-		control("STATIC", "v"+appVersion+" | Windows 64-bit | Offline | Drop X5 / 05R files to review; Korg confirmation supported.", 0, 0, 18, 682, 655, 32, 0)
+		control("STATIC", "Activity", 0, 0, 20, 484, 300, 18, 0)
+		results = control("EDIT", "", wsTab|0x4|0x40|0x800|0x200000, 0x200, 16, 504, 688, 112, 0)
+		hint(h, "Version "+appVersion, 20, 630, 300, 20)
+		control("BUTTON", "Open log folder", wsTab, 0, 564, 624, 140, 28, idOpenLog)
+		shell.NewProc("DragAcceptFiles").Call(mainwin, 1)
 		refreshPorts()
 		if diagFile == nil {
 			alert("Diagnostic log could not be opened: " + diagError)
 		} else {
-			logLine("Diagnostic log: %s", diagPath)
+			diag("Diagnostic log: %s", diagPath)
 		}
 		return 0
+	case 0x138: // WM_CTLCOLORSTATIC
+		return paintText(w, l)
 	case 0x233: // WM_DROPFILES
 		onDrop(w)
 		return 0
@@ -662,10 +713,6 @@ func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
 		case idChoose:
 			if !busy() {
 				choose()
-			}
-		case idConvert:
-			if !busy() {
-				run()
 			}
 		case idRefresh:
 			if !busy() {
@@ -682,6 +729,10 @@ func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
 		case idBackup:
 			if !busy() {
 				startBackup()
+			}
+		case idRestore:
+			if !busy() {
+				startRestore()
 			}
 		case idTest:
 			if !busy() {
@@ -775,25 +826,24 @@ func main() {
 // createMainWindow builds the hidden main window with all controls. It returns 0 after showing an error.
 func createMainWindow() uintptr {
 	// Register the native up-down window class before constructing the UI.
-	icc := struct{ Size, Classes uint32 }{8, 0x11} // ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES
+	icc := struct{ Size, Classes uint32 }{8, 0x31} // ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS
 	ok, _, _ := syscall.NewLazyDLL("comctl32.dll").NewProc("InitCommonControlsEx").Call(uintptr(unsafe.Pointer(&icc)))
 	runtime.KeepAlive(&icc)
 	if ok == 0 {
 		diag("InitCommonControlsEx failed for up-down control")
 	}
 	instance, _, _ = k.NewProc("GetModuleHandleW").Call(0)
-	font, _, _ = g.NewProc("GetStockObject").Call(17)
+	setupLook()
 	cursor, _, _ := u.NewProc("LoadCursorW").Call(0, 32512)
-	ico, _, _ := u.NewProc("LoadIconW").Call(0, 32512)
 	name := syscall.StringToUTF16Ptr("KorgX5ConverterWindow")
-	wc := wndclass{Proc: syscall.NewCallback(wndproc), Instance: instance, Icon: ico, Cursor: cursor, Background: 16, ClassName: uintptr(unsafe.Pointer(name)), IconSmall: ico}
+	wc := wndclass{Proc: syscall.NewCallback(wndproc), Instance: instance, Icon: appIcon(px(32)), Cursor: cursor, Background: 6, ClassName: uintptr(unsafe.Pointer(name)), IconSmall: appIcon(px(16))}
 	wc.Size = uint32(unsafe.Sizeof(wc))
 	a, _, _ := u.NewProc("RegisterClassExW").Call(uintptr(unsafe.Pointer(&wc)))
 	if a == 0 {
 		alert("Could not register application window.")
 		return 0
 	}
-	h, _, _ := create.Call(0, uintptr(unsafe.Pointer(name)), ptr("Korg X5 Studio v"+appVersion), 0x00ca0000, 0x80000000, 0x80000000, 700, 768, 0, 0, instance, 0)
+	h := openWindow(uintptr(unsafe.Pointer(name)), "Korg X5 Studio", 720, 662, 0)
 	runtime.KeepAlive(name)
 	if h == 0 {
 		alert("Could not create application window.")
@@ -812,10 +862,11 @@ const (
 	idBackup    = 207
 	idOpenLog   = 208
 	idTest      = 211
+	idRestore   = 212
 )
 
 var mm = syscall.NewLazyDLL("winmm.dll")
-var inBox, outBox, delayBox, sendButton, receiveButton, backupButton, testButton, stopButton, saveButton, refreshButton uintptr
+var inBox, outBox, delayBox, sendButton, receiveButton, backupButton, restoreButton, testButton, stopButton, saveButton, refreshButton uintptr
 var delaySpin uintptr
 var delaySpinReady bool
 var inIDs, outIDs []uintptr
@@ -853,6 +904,24 @@ var linkTest, testHeard bool
 var testChannel int
 var testReplies [2][]byte
 var onTestDone = showTest
+
+// A restore is a connection test, then the transfer, then a reading that is compared with the backup.
+type restoreJob struct {
+	id, inputID uintptr
+	ch, delayMS int
+	slow, sent  bool
+	name        string
+	dump        keyboardDump
+	sel         backupSelection
+	messages    [][]byte
+}
+
+var restore *restoreJob
+var onRestoreDone = showRestore
+
+// The progress bar estimates the position inside the current message.
+var statusLabel, progressBar uintptr
+var partStart time.Time
 
 // Reading the keyboard sends one request at a time and waits for its reply, with the same
 // transport and reply input as a confirmed send.
@@ -964,6 +1033,7 @@ func updateButtons() {
 	enable(sendButton, idle && len(outIDs) > 0)
 	enable(receiveButton, idle && len(inIDs) > 0)
 	enable(backupButton, idle && len(inIDs) > 0 && len(outIDs) > 0)
+	enable(restoreButton, idle && len(inIDs) > 0 && len(outIDs) > 0)
 	enable(testButton, idle && len(inIDs) > 0 && len(outIDs) > 0)
 	enable(refreshButton, idle)
 	enable(inBox, idle)
@@ -974,33 +1044,110 @@ func updateButtons() {
 	enable(slowCheck, idle)
 	enable(stopButton, busy() && !captureStopping && !outStopping)
 	enable(saveButton, !busy() && captureReady)
+	showProgress()
+}
+
+// showProgress says in plain words what is going on.
+func showProgress() {
+	status, percent := "Ready.", 0
+	switch {
+	case transferLocked:
+		status = "Close the app and start it again."
+	case hOut != 0 && len(outMessages) > 0:
+		size := func(i int) int {
+			if reading {
+				return dumpItems[i].wireSize()
+			}
+			return len(outMessages[i])
+		}
+		done, total, current := 0, 0, 0
+		for i := range outMessages {
+			if i < outIndex {
+				done += size(i)
+			} else if i == outIndex {
+				current = size(i)
+			}
+			total += size(i)
+		}
+		elapsed := time.Since(partStart)
+		if slowMode && outOffset > 0 {
+			elapsed = time.Duration(outOffset) * time.Second / 3125
+		}
+		percent = progressPercent(done, current, total, elapsed)
+		switch {
+		case restore != nil && linkTest:
+			status, percent = "Step 1 of 3: checking the connection...", 0
+		case restore != nil && reading:
+			status = "Step 3 of 3: reading the keyboard to check the result..."
+		case restore != nil:
+			status = "Step 2 of 3: writing the backup. Do not touch the keyboard."
+		case linkTest:
+			status, percent = "Testing the connection. Press a few keys on the keyboard.", 0
+		case reading:
+			status = "Reading the keyboard. Do not play or press its buttons."
+		default:
+			status = "Sending. Do not play or press buttons on the keyboard."
+		}
+	case hIn != 0:
+		status = "Receiving. Start the data dump on the keyboard."
+	}
+	if selectedText(statusLabel) != status {
+		text(statusLabel, status)
+	}
+	send.Call(progressBar, 0x402, uintptr(percent), 0)
+	if !busy() {
+		killTimer(14)
+	}
+}
+func selectedText(h uintptr) string {
+	var b [256]uint16
+	u.NewProc("GetWindowTextW").Call(h, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)))
+	return syscall.UTF16ToString(b[:])
 }
 func setupMidiUI() {
-	control("BUTTON", "2. Send and receive SysEx (.syx)", 7, 0, 12, 220, 655, 280, 0)
-	control("STATIC", "MIDI output (to keyboard):", 0, 0, 26, 247, 185, 21, 0)
-	outBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 217, 243, 305, 220, 0)
-	refreshButton = control("BUTTON", "Refresh ports", wsTab, 0, 533, 243, 120, 28, idRefresh)
-	control("STATIC", "MIDI input (from keyboard):", 0, 0, 26, 285, 185, 21, 0)
-	inBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 217, 281, 305, 220, 0)
-	testButton = control("BUTTON", "Test connection", wsTab, 0, 533, 281, 120, 28, idTest)
-	control("STATIC", "Transfer Delay:", 0, 0, 26, 323, 185, 22, 0)
-	delayBox = control("EDIT", "250", wsTab|0x2000|0x80, 0x200, 217, 319, 110, 26, 0)
+	control("BUTTON", "Connection", 7, 0, 16, 66, 688, 128, 0)
+	control("STATIC", "MIDI output (to keyboard)", 0, 0, 32, 92, 170, 20, 0)
+	outBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 206, 88, 330, 220, 0)
+	refreshButton = control("BUTTON", "Refresh", wsTab, 0, 548, 87, 140, 27, idRefresh)
+	control("STATIC", "MIDI input (from keyboard)", 0, 0, 32, 126, 170, 20, 0)
+	inBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 206, 122, 330, 220, 0)
+	testButton = control("BUTTON", "Test connection", wsTab, 0, 548, 121, 140, 27, idTest)
+	control("STATIC", "MIDI channel", 0, 0, 32, 160, 170, 20, 0)
+	channelBox = control("COMBOBOX", "", wsTab|3|0x200000, 0, 206, 156, 70, 250, 0)
+	for i := 1; i <= 16; i++ {
+		send.Call(channelBox, 0x143, 0, ptr(fmt.Sprint(i)))
+	}
+	send.Call(channelBox, 0x14e, 0, 0)
+	hint(mainwin, "Must match the global channel of the keyboard.", 290, 160, 380, 20)
+
+	control("BUTTON", "Whole keyboard", 7, 0, 16, 200, 338, 104, 0)
+	backupButton = control("BUTTON", "Back up keyboard...", wsTab, 0, 32, 222, 148, 34, idBackup)
+	restoreButton = control("BUTTON", "Restore backup...", wsTab, 0, 190, 222, 148, 34, idRestore)
+	hint(mainwin, "Saves the whole memory to a file, or writes a backup to the keyboard and checks it.", 32, 262, 310, 36)
+
+	control("BUTTON", "Sound banks", 7, 0, 366, 200, 338, 104, 0)
+	control("BUTTON", "Convert X5 / 05R...", wsTab, 0, 382, 222, 148, 34, idChoose)
+	sendButton = control("BUTTON", "Send SYX file...", wsTab, 0, 540, 222, 148, 34, idSend)
+	hint(mainwin, "Converts old banks to .syx files. You can also drop .X5 and .05R files on this window.", 382, 262, 310, 36)
+
+	control("BUTTON", "Transfer options", 7, 0, 16, 310, 688, 98, 0)
+	slowCheck = control("BUTTON", "Slow mode (Roland UM-ONE, inexpensive cables)", wsTab|3, 0, 32, 334, 324, 22, 210)
+	ackCheck = control("BUTTON", "Wait for Korg confirmation of each message", wsTab|3, 0, 32, 368, 324, 22, 209)
+	control("STATIC", "Pause between messages", 0, 0, 382, 336, 150, 20, 0)
+	delayBox = control("EDIT", "250", wsTab|0x2000|0x80, 0x200, 540, 332, 90, 24, 0)
 	setupDelaySpin()
-	control("STATIC", "ms (10-60000)", 0, 0, 338, 323, 180, 22, 0)
-	sendButton = control("BUTTON", "Send SYX file...", wsTab, 0, 26, 360, 190, 33, idSend)
-	backupButton = control("BUTTON", "Back up keyboard...", wsTab, 0, 230, 360, 190, 33, idBackup)
-	stopButton = control("BUTTON", "Stop transfer", wsTab, 0, 434, 360, 190, 33, idStop)
-	receiveButton = control("BUTTON", "Start receiving", wsTab, 0, 26, 404, 190, 33, idReceive)
-	saveButton = control("BUTTON", "Save received SYX...", wsTab, 0, 230, 404, 190, 33, idSave)
-	control("BUTTON", "Open log folder", wsTab, 0, 434, 404, 190, 33, idOpenLog)
-	ackCheck = control("BUTTON", "Require Korg processing confirmation (optional; both MIDI cables)", wsTab|3, 0, 26, 442, 390, 24, 209)
-	slowCheck = control("BUTTON", "Slow mode for cheap MIDI cables", wsTab|3, 0, 434, 442, 222, 24, 210)
+	control("STATIC", "ms", 0, 0, 638, 336, 40, 20, 0)
+	receiveButton = control("BUTTON", "Receive manually", wsTab, 0, 382, 366, 148, 28, idReceive)
+	saveButton = control("BUTTON", "Save received...", wsTab, 0, 540, 366, 148, 28, idSave)
+
+	statusLabel = control("STATIC", "Ready.", 0, 0, 20, 418, 530, 20, 0)
+	progressBar = control("msctls_progress32", "", 0, 0, 16, 444, 534, 16, 0)
+	stopButton = control("BUTTON", "Stop", wsTab, 0, 564, 432, 140, 34, idStop)
 	if defaultRequireConfirmation {
 		send.Call(ackCheck, 0xf1, 1, 0)
 	} else {
 		send.Call(ackCheck, 0xf1, 0, 0)
 	}
-	control("STATIC", "Back up needs both MIDI cables. Start receiving records a dump that you start on the keyboard.", 0, 0, 26, 471, 620, 24, 0)
 }
 
 // WinMM device names: both capability structures begin with MID/PID/version and 32 UTF-16 chars.
@@ -1036,7 +1183,7 @@ func refreshPorts() {
 	inIDs = portNames(true, inBox)
 	outIDs = portNames(false, outBox)
 	resetLog()
-	logLine("Found %d MIDI input(s), %d output(s). Select the correct interface in both lists.", len(inIDs), len(outIDs))
+	logLine("Found %d MIDI output(s) and %d input(s). Select the interface of the keyboard in both lists.", len(outIDs), len(inIDs))
 	updateButtons()
 }
 func selectedName(box uintptr) string {
@@ -1076,6 +1223,7 @@ func lockTransfer(e error) {
 	outWaiting = false
 	reading = false
 	linkTest = false
+	restore = nil
 	logLine("Driver cleanup failed: %v. Close and restart the application before another transfer.", e)
 	updateButtons()
 }
@@ -1103,7 +1251,7 @@ func setupDelaySpin() {
 		udmSetRange32  = 0x046f
 		udmSetPos32    = 0x0471
 	)
-	delaySpin = control("msctls_updown32", "", udsSetBuddyInt|udsAlignRight|udsArrowKeys|udsNoThousands, 0, 309, 319, 18, 26, idDelaySpin)
+	delaySpin = control("msctls_updown32", "", udsSetBuddyInt|udsAlignRight|udsArrowKeys|udsNoThousands, 0, 612, 332, 18, 24, idDelaySpin)
 	if delaySpin == 0 {
 		diag("Could not create native transfer delay spinner; manual input remains available")
 		alert("Could not create the transfer delay arrows. Manual input is still available.")
@@ -1196,7 +1344,9 @@ func startSend() {
 
 // beginSend starts a transfer that the user has already confirmed.
 func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int, verify, listen, slow bool) {
-	resetLog()
+	if restore == nil || linkTest {
+		resetLog()
+	}
 	diag("Send confirmed: %d messages; strict Korg confirmation=%t; slow mode=%t", len(messages), verify, slow)
 	total := 0
 	for i, m := range messages {
@@ -1207,10 +1357,11 @@ func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int,
 	h, e := openMidi("midiOutOpen", id)
 	if e != nil {
 		logLine("%v", e)
-		endRead()
+		transferEnded()
 		return
 	}
 	hOut = h
+	setTimer(14, 200)
 	ackMode = verify
 	replyInput = verify || listen
 	confirmedCount, refusedCount, outWaiting = 0, 0, false
@@ -1275,12 +1426,16 @@ func sendNext() {
 				return
 			}
 			logLine("Finished: %d messages, %d bytes submitted to the MIDI driver. %s", outIndex, outBytes, sendResult(replyInput, expected, confirmedCount, refusedCount))
+			if restore != nil {
+				restore.sent = refusedCount == 0
+			}
 		}
 		finishOutput()
 		return
 	}
 	m := outMessages[outIndex]
 	if outOffset == 0 {
+		partStart = time.Now()
 		if ackMode {
 			gate = processingGate{channel: m[2], expected: expectedAck(m)}
 			if reading {
@@ -1518,15 +1673,13 @@ func finishOutput() {
 	outStopping = false
 	outWaiting = false
 	gate = processingGate{}
-	if replyInput || ackMode {
-		if hIn != 0 {
-			stopInput() // a finished reading continues when the input is closed
-		} else {
-			ackMode = false
-			replyInput = false
-			updateButtons()
-			endRead()
-		}
+	if (replyInput || ackMode) && hIn != 0 {
+		stopInput() // transferEnded follows when the input is closed
+	} else {
+		ackMode = false
+		replyInput = false
+		updateButtons()
+		transferEnded()
 	}
 	updateButtons()
 }
@@ -1539,6 +1692,10 @@ func onLateReply(status byte) {
 	if replyRefused(status) {
 		refusedCount++
 		logLine("The keyboard refused a message (0x%02X).", status)
+		if restore != nil {
+			stopOutput()
+			return
+		}
 	} else {
 		confirmedCount++
 		logLine("The keyboard confirmed a message (0x%02X).", status)
@@ -1655,25 +1812,133 @@ func readFailed(reason string) {
 	stopOutput()
 }
 
-// endRead runs when both ports are closed.
-func endRead() {
-	if linkTest {
+// transferEnded runs when both ports are closed. A restore continues here with its next step.
+func transferEnded() {
+	job := restore
+	switch {
+	case linkTest:
 		linkTest = false
-		if readDone {
-			ok, result := testResult(testChannel, testReplies[0], testReplies[1], testHeard)
+		if !readDone {
+			endRestore(false, "Nothing was written to the keyboard.")
+			return
+		}
+		ok, result := testResult(testChannel, testReplies[0], testReplies[1], testHeard)
+		if job == nil {
 			logLine("%s", result)
 			onTestDone(ok, result)
+		} else if !ok {
+			endRestore(false, "Nothing was written to the keyboard. "+result)
+		} else {
+			logLine("%s", result)
+			beginSend(job.id, job.inputID, job.messages, job.name, job.delayMS, false, true, job.slow)
 		}
-		return
-	}
-	if !reading {
-		return
-	}
-	reading = false
-	if readDone {
-		onReadDone()
+	case reading:
+		reading = false
+		if job == nil {
+			if readDone {
+				onReadDone()
+			}
+			return
+		}
+		if readDone {
+			if got, e := parseDump(readReplies); e == nil {
+				endRestore(restoreResult(compareRestore(job.dump, got, job.sel)))
+				return
+			}
+		}
+		endRestore(false, restoreUnchecked)
+	case job != nil && job.sent:
+		beginRead(job.id, job.inputID, job.ch)
+	case job != nil:
+		reason := restoreIncomplete
+		if refusedCount > 0 {
+			reason += " " + sendResult(true, expectedReplies(job.messages), confirmedCount, refusedCount)
+		}
+		endRestore(false, reason)
 	}
 }
+func endRestore(ok bool, result string) {
+	if restore == nil {
+		return
+	}
+	restore, readReplies = nil, nil
+	logLine("%s", result)
+	updateButtons()
+	onRestoreDone(ok, result)
+}
+func showRestore(ok bool, result string) {
+	icon := uintptr(0x30)
+	if ok {
+		icon = 0x40
+	}
+	msgbox.Call(mainwin, ptr(result), ptr("Restore backup"), icon)
+}
+func startRestore() {
+	diag("Restore button pressed")
+	if transferLocked {
+		return
+	}
+	id, ok := selectedPort(outBox, outIDs)
+	inputID, found := selectedPort(inBox, inIDs)
+	idx, _, _ := send.Call(channelBox, 0x147, 0, 0)
+	if !ok || !found || idx > 15 {
+		alert("Select the MIDI output, the MIDI input and the MIDI channel of the keyboard. A restore needs both MIDI cables.")
+		return
+	}
+	delayMS, e := readDelay()
+	if e != nil {
+		alert(e.Error())
+		return
+	}
+	paths := chooseFiles("syx", "Select a keyboard backup", false)
+	if len(paths) != 1 {
+		return
+	}
+	info, e := os.Stat(paths[0])
+	if e != nil || info.Size() > maxTransfer {
+		alert("Cannot read the file, or it exceeds 16 MiB.")
+		return
+	}
+	raw, e := os.ReadFile(paths[0])
+	if e != nil {
+		alert(e.Error())
+		return
+	}
+	dump, e := parseBackup(raw)
+	if e != nil {
+		alert(e.Error() + ".")
+		return
+	}
+	name := filepath.Base(paths[0])
+	diag("Restore file name=%q bytes=%d sha256=%x", name, len(raw), sha256.Sum256(raw))
+	sel, chosen := reviewDump(dump, reviewRestore, "Backup: "+name)
+	if !chosen {
+		return
+	}
+	messages, e := restoreMessages(dump, sel, int(idx)+1)
+	if e != nil {
+		alert(e.Error())
+		return
+	}
+	slow, _, _ := send.Call(slowCheck, 0xf0, 0, 0)
+	if !confirm(fmt.Sprintf("Restore %s to the keyboard?\n\nOutput: %s\nInput: %s\nMIDI channel: %d\nPrograms: %d, combinations: %d, drum kits: %s, Multi: %s, Global settings: %s\n\nThis REPLACES the selected sounds and settings that are now in the keyboard. Back up the keyboard first if you want to keep them. Turn off memory protection in GLOBAL mode.\n\nThe app checks the connection, writes the backup, and reads the keyboard again to compare. Do not play or press buttons until it finishes.", name, selectedName(outBox), selectedName(inBox), int(idx)+1, countSounds(sel.Programs), countSounds(sel.Combinations), yesNo(sel.DrumPair), yesNo(sel.Multi), yesNo(sel.Global))) {
+		return
+	}
+	beginRestore(&restoreJob{id: id, inputID: inputID, ch: int(idx) + 1, delayMS: max(delayMS, restorePauseMS), slow: slow == 1, name: name, dump: dump, sel: sel, messages: messages})
+}
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
+
+// beginRestore starts a restore that the user has already confirmed.
+func beginRestore(job *restoreJob) {
+	restore = job
+	beginTest(job.id, job.inputID, job.ch)
+}
+
 func reviewBackup() {
 	dump, e := parseDump(readReplies)
 	readReplies = nil
@@ -1681,27 +1946,10 @@ func reviewBackup() {
 		logLine("ERROR: %v", e)
 		return
 	}
-	reviewKeyboard, reviewExtras = true, nil
-	if dump.hasMulti() {
-		reviewExtras = append(reviewExtras, "Multi setup")
-	}
-	if dump.hasGlobal() {
-		reviewExtras = append(reviewExtras, "Global settings (tuning, transpose, pedals, scales, curves)")
-	}
-	previewActive = true
-	sounds, action := openReview(dump.legacyLayout(), fmt.Sprintf("Contents of the keyboard  |  MIDI channel %d", readChannel))
-	previewActive = false
-	if action != 1 {
+	sel, chosen := reviewDump(dump, reviewSave, fmt.Sprintf("Contents of the keyboard  |  MIDI channel %d", readChannel))
+	if !chosen {
 		logLine("Backup cancelled. Nothing was saved.")
 		return
-	}
-	sel := backupSelection{soundSelection: sounds}
-	extras := reviewExtraResult
-	if dump.hasMulti() {
-		sel.Multi, extras = extras[0], extras[1:]
-	}
-	if dump.hasGlobal() {
-		sel.Global = extras[0]
 	}
 	data, e := buildBackup(dump, sel)
 	if e != nil {
@@ -1712,6 +1960,32 @@ func reviewBackup() {
 	logLine("Backup ready: Programs %d | Combinations %d | Drum kits %t | Multi %t | Global %t | %d bytes.", countSounds(sel.Programs), countSounds(sel.Combinations), sel.DrumPair, sel.Multi, sel.Global, len(data))
 	updateButtons()
 	saveCapture()
+}
+
+// reviewDump lets the user choose parts of a memory dump.
+func reviewDump(dump keyboardDump, kind int, title string) (sel backupSelection, ok bool) {
+	reviewKind, reviewExtras = kind, nil
+	if dump.hasMulti() {
+		reviewExtras = append(reviewExtras, "Multi setup")
+	}
+	if dump.hasGlobal() {
+		reviewExtras = append(reviewExtras, "Global settings (tuning, transpose, pedals, scales, curves)")
+	}
+	previewActive = true
+	sounds, action := openReview(dump.legacyLayout(), title)
+	previewActive = false
+	if action != 1 {
+		return sel, false
+	}
+	sel.soundSelection = sounds
+	extras := reviewExtraResult
+	if dump.hasMulti() {
+		sel.Multi, extras = extras[0], extras[1:]
+	}
+	if dump.hasGlobal() {
+		sel.Global = extras[0]
+	}
+	return sel, true
 }
 func startReceive() {
 	diag("Receive button pressed")
@@ -1734,6 +2008,7 @@ func startReceive() {
 		return
 	}
 	hIn = h
+	setTimer(14, 1000)
 	capture = nil
 	captureProblems = ""
 	captureBad = false
@@ -1770,7 +2045,7 @@ func startReceive() {
 		stopInput()
 		return
 	}
-	logLine("Listening. Initiate the data dump on the Korg. Wait for the keyboard to finish, then Stop transfer.")
+	logLine("Listening. Initiate the data dump on the Korg. Wait for the keyboard to finish, then click Stop.")
 	updateButtons()
 }
 func onInput(m uint32, h, p uintptr) {
@@ -1887,7 +2162,7 @@ func finishInputIfReady() {
 		replyInput = false
 		ackBytes = nil
 		updateButtons()
-		endRead()
+		transferEnded()
 		return
 	}
 	if !captureBad {
@@ -1896,7 +2171,7 @@ func finishInputIfReady() {
 			logLine("Cannot save: %v", e)
 		} else {
 			captureReady = true
-			logLine("Capture ready: %d complete SysEx messages, %d bytes. Click Save received SYX.", len(messages), len(capture))
+			logLine("Capture ready: %d complete SysEx messages, %d bytes. Click Save received.", len(messages), len(capture))
 			logLine("Framing verified; completeness of the instrument's entire memory is not guaranteed.")
 			found, problems := checkDump(messages)
 			for _, line := range found {
@@ -1919,6 +2194,10 @@ func stopTransfer() {
 	}
 }
 func onTimer(id uintptr) {
+	if id == 14 {
+		showProgress()
+		return
+	}
 	if !quietPart() || id != 11 {
 		diag("Timer fired id=%d", id)
 	}
@@ -1956,7 +2235,7 @@ func onTimer(id uintptr) {
 				readFailed("no answer within 15 seconds")
 				return
 			}
-			logLine("No Korg reply 0x%02X for message %d/%d (command 0x%02X) within 15 seconds. Strict mode stopped transfer; remaining messages not sent. To send without waiting, uncheck Require Korg processing confirmation and retry only after checking the instrument state.", gate.expected, outIndex+1, len(outMessages), outMessages[outIndex][4])
+			logLine("No Korg reply 0x%02X for message %d/%d (command 0x%02X) within 15 seconds. Strict mode stopped transfer; remaining messages not sent. To send without waiting, uncheck Wait for Korg confirmation and retry only after checking the instrument state.", gate.expected, outIndex+1, len(outMessages), outMessages[outIndex][4])
 			logLine("%s Use Test connection to check both directions.", noReplyHelp)
 			stopOutput()
 		}

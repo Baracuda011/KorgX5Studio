@@ -1,6 +1,6 @@
 # Korg X5 Studio
 
-Offline conversion and bidirectional SysEx transfer for Korg X5D. Unofficial project, not affiliated with Korg. Current version: 0.9.1. The macOS app is a preview: keyboard backup works with a real instrument, but sending to one from a Mac has not been tested yet.
+Back up, restore and convert the sounds of the Korg X5D. Works offline. Unofficial project, not affiliated with Korg. Current version: 0.10.0. The macOS app is a preview: keyboard backup and sending banks work with a real instrument.
 
 ## Download and install
 
@@ -31,15 +31,28 @@ Back up your keyboard before you send anything to it.
 
 1. Connect both MIDI cables: keyboard OUT to interface IN, and keyboard IN to interface OUT.
 2. On the keyboard, enable System Exclusive (**EX: ENA**) in GLOBAL mode and note its MIDI channel.
-3. In the app, select the MIDI output, the MIDI input and the same MIDI channel, then choose **Back up keyboard**.
+3. In the app, select the MIDI output, the MIDI input and the same MIDI channel, then choose **Back up keyboard** (**Back up** on macOS).
 4. The app reads all programs, combinations, drum kits, Multi and Global settings. This takes about 20 seconds.
-5. Check what you want to keep and save it as a `.syx` file. **Send SYX file** writes it back later.
+5. Check what you want to keep and save it as a `.syx` file. **Restore backup** writes it back later.
 
-Reading uses only the dump requests documented in the Korg X5D manual and never changes the keyboard. Sounds that you edited but did not write to memory are not included, and neither are the MIDI channel and the memory protection settings, because the keyboard does not send them. For a safe backup, keep everything selected. If you save only some of the programs or combinations, sending the file back writes only those slots.
+Reading uses only the dump requests documented in the Korg X5D manual and never changes the keyboard. Sounds that you edited but did not write to memory are not included, and neither are the MIDI channel and the memory protection settings, because the keyboard does not send them. For a safe backup, keep everything selected. If you save only some of the programs or combinations, use **Send SYX file** to write only those slots.
 
-With only one cable, or for other data, use **Start receiving** and start the data dump on the keyboard.
+With only one cable, or for other data, use **Receive manually** and start the data dump on the keyboard.
 
-Reading was tested with a real keyboard on Windows and on macOS. Sending a backup back to the keyboard has not been tested yet.
+Reading was tested with a real keyboard on Windows and on macOS.
+
+## Restore a backup
+
+A restore replaces the sounds and settings that are now in the keyboard. Back up the keyboard first if you want to keep them.
+
+1. Connect both MIDI cables, enable System Exclusive (**EX: ENA**) and turn off memory protection in GLOBAL mode.
+2. Choose **Restore backup** (**Restore** on macOS) and select the `.syx` file.
+3. Check what you want to restore. Everything is selected at first.
+4. The app checks the connection, writes the backup, and then reads the keyboard again and compares every byte. This takes about a minute, or two in slow mode. Do not play or press buttons until it finishes.
+
+The app writes nothing if the keyboard does not answer. It stops if the keyboard refuses the data. At the end it tells you if everything matches or which sounds are different. The backup is adapted to the MIDI channel selected in the app, and the file itself is not changed.
+
+Restore accepts files with all programs, combinations and drum kits: backups made by this app and fully converted X5 / 05R banks. Use **Send SYX file** for other files. Restoring has been tested with a virtual keyboard only.
 
 ## The keyboard does not react
 
@@ -55,12 +68,12 @@ When a MIDI input is selected, the app also listens while it sends. At the end i
 
 Some inexpensive USB MIDI cables cannot store a long SysEx message. They lose part of it when a computer sends faster than the MIDI connection can carry it. The keyboard then reports an error, or sounds end up wrong. If that happens:
 
-1. Check **Slow mode for cheap MIDI cables** and send the file again. The app then sends small parts with short pauses, and a full bank file takes up to a minute.
-2. **Transfer Delay** does not help with this problem. It only adds a pause between messages, and one message can contain a whole bank of sounds.
+1. Check **Slow mode** and send the file again. The app then sends small parts with short pauses, and a full bank file takes up to a minute.
+2. **Pause between messages** does not help with this problem. It only adds a pause between messages, and one message can contain a whole bank of sounds.
 
 When you receive a backup, the app compares each complete bank with its known size and warns you if the cable lost data. If you see the warning, receive the backup again and do not use the damaged one. The check detects missing bytes, not changed ones. It cannot repair the data, and slow mode has no effect on receiving: if the warning keeps coming back, use a better interface.
 
-Slow mode is tested with virtual MIDI devices, not yet with a real cheap cable.
+Slow mode is tested with virtual MIDI devices. Reports from real cables are welcome.
 
 ## Features
 
@@ -68,7 +81,8 @@ Slow mode is tested with virtual MIDI devices, not yet with a real cheap cable.
 - Review and select individual sounds, keep original memory slots. Full-bank output retains the tested reference bytes.
 - Batch conversion and drag-and-drop; save alongside each source, never overwrite existing files.
 - Keyboard backup: reads the whole memory and saves the sounds and settings you select.
-- SysEx send/receive, adjustable transfer delay (10–60,000 ms, step 10), optional Korg acknowledgements disabled by default, persistent diagnostics.
+- Restore of a whole backup or selected parts, checked by reading the keyboard again.
+- SysEx send/receive, adjustable pause between messages (10–60,000 ms, step 10), optional Korg acknowledgements disabled by default, persistent diagnostics.
 - Connection test, and a clear result after each transfer.
 - Optional slow mode for interfaces that lose data, and a size check for received bank dumps.
 - No internet or cloud service required at runtime. Global and Multi settings excluded from legacy conversion. Arbitrary compatible `.syx` files may contain other settings.
@@ -85,6 +99,8 @@ Back up the instrument before sending. Selected combinations may depend on progr
 ## Structure
 
 - `core.go`: shared production conversion, validation, message splitting and acknowledgement rules, extracted from the Windows v0.8 source.
+- `restore.go`: shared restore checks, comparison and progress estimate.
+- `resources/`: Windows icon and manifest. `go run resources/winres.go` packs them into `resource_windows_amd64.syso`.
 - `connection.go`: shared connection test and the result of a transfer.
 - `backup.go`: shared read requests, reply checks and selective backup files.
 - `main_windows.go`: original Win32/WinMM frontend and transfer handling.
@@ -110,7 +126,7 @@ macOS with Apple Command Line Tools and Go:
 bash macos/build.sh
 ```
 
-The build script uses ad-hoc signing for testing only. For distribution to other users, add a Developer ID certificate and Apple notarization; do not disable Gatekeeper globally. MIDI transfer from a Mac to a real instrument has not been tested yet. A Mac running Audio MIDI Setup must see the connected interface.
+The build script uses ad-hoc signing for testing only. For distribution to other users, add a Developer ID certificate and Apple notarization; do not disable Gatekeeper globally. A Mac running Audio MIDI Setup must see the connected interface.
 
 ## Tests
 
@@ -131,7 +147,7 @@ Both platforms expose an Open log folder button. Logs stay local and may contain
 
 ## Known limitations
 
-The connection test, slow mode and restoring a backup were not yet tested with a real instrument. On macOS, sending to an instrument and drag-and-drop still need testing on a real Mac. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
+Restoring a backup was not yet tested with a real instrument. On macOS, drag-and-drop still needs testing on a real Mac. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
 
 ## License
 

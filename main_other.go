@@ -14,7 +14,7 @@ import (
 // JSON command bridge for the native macOS frontend. No network or external services.
 func runCore(args []string) (any, error) {
 	if len(args) < 2 {
-		return nil, fmt.Errorf("usage: inspect PATH | convert PATH CHANNEL SELECTION | split PATH | requests CHANNEL | test-requests CHANNEL | test-result CHANNEL HEARD IDENTITY MODE | send-result LISTENED EXPECTED CONFIRMED REFUSED | inspect-backup PATH | build-backup PATH SELECTION")
+		return nil, fmt.Errorf("usage: inspect PATH | convert PATH CHANNEL SELECTION | split PATH | requests CHANNEL | test-requests CHANNEL | test-result CHANNEL HEARD IDENTITY MODE | send-result LISTENED EXPECTED CONFIRMED REFUSED | inspect-backup PATH | build-backup PATH SELECTION | build-restore PATH SELECTION CHANNEL | check-restore READ_PATH SELECTION PATH")
 	}
 	switch args[0] {
 	case "inspect":
@@ -81,15 +81,13 @@ func runCore(args []string) (any, error) {
 		p, c := soundNames(k.legacyLayout())
 		return map[string]any{"programs": p, "combinations": c, "multi": k.hasMulti(), "global": k.hasGlobal()}, nil
 	case "build-backup":
-		if len(args) != 3 || len(args[2]) != 203 {
-			return nil, fmt.Errorf("expected 203 selection bits")
+		if len(args) != 3 {
+			return nil, fmt.Errorf("expected path and selection")
 		}
-		var s backupSelection
-		var e error
-		if s.soundSelection, e = parseBits(args[2][:201]); e != nil {
+		s, e := parseBackupBits(args[2])
+		if e != nil {
 			return nil, e
 		}
-		s.Multi, s.Global = args[2][201] == '1', args[2][202] == '1'
 		k, e := readDump(args[1])
 		if e != nil {
 			return nil, e
@@ -99,6 +97,45 @@ func runCore(args []string) (any, error) {
 			return nil, e
 		}
 		return map[string]any{"data": out}, nil
+	case "build-restore":
+		if len(args) != 4 {
+			return nil, fmt.Errorf("expected path, selection and channel")
+		}
+		s, e := parseBackupBits(args[2])
+		if e != nil {
+			return nil, e
+		}
+		ch, e := strconv.Atoi(args[3])
+		if e != nil {
+			return nil, e
+		}
+		k, e := readDump(args[1])
+		if e != nil {
+			return nil, e
+		}
+		m, e := restoreMessages(k, s, ch)
+		if e != nil {
+			return nil, e
+		}
+		return map[string]any{"messages": m, "ackCodes": ackCodes(m), "pause": restorePauseMS, "incomplete": restoreIncomplete, "unchecked": restoreUnchecked}, nil
+	case "check-restore":
+		if len(args) != 4 {
+			return nil, fmt.Errorf("expected two paths and selection")
+		}
+		s, e := parseBackupBits(args[2])
+		if e != nil {
+			return nil, e
+		}
+		got, e := readDump(args[1])
+		if e != nil {
+			return nil, e
+		}
+		want, e := readDump(args[3])
+		if e != nil {
+			return nil, e
+		}
+		ok, result := restoreResult(compareRestore(want, got, s))
+		return map[string]any{"ok": ok, "result": result}, nil
 	case "convert":
 		if len(args) != 4 || len(args[3]) != 201 {
 			return nil, fmt.Errorf("expected channel and 201 selection bits")
@@ -143,15 +180,26 @@ func runCore(args []string) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		acks := make([]int, len(m))
-		for i, msg := range m {
-			acks[i] = int(expectedAck(msg))
-		}
 		found, problems := checkDump(m)
-		return map[string]any{"messages": m, "bytes": len(data), "ackCodes": acks, "found": found, "problems": problems}, nil
+		return map[string]any{"messages": m, "bytes": len(data), "ackCodes": ackCodes(m), "found": found, "problems": problems}, nil
 	default:
 		return nil, fmt.Errorf("unknown command")
 	}
+}
+func ackCodes(m [][]byte) []int {
+	codes := make([]int, len(m))
+	for i, msg := range m {
+		codes[i] = int(expectedAck(msg))
+	}
+	return codes
+}
+func parseBackupBits(bits string) (s backupSelection, e error) {
+	if len(bits) != 203 {
+		return s, fmt.Errorf("expected 203 selection bits")
+	}
+	s.soundSelection, e = parseBits(bits[:201])
+	s.Multi, s.Global = bits[201] == '1', bits[202] == '1'
+	return s, e
 }
 func soundNames(raw []byte) (programs, combinations []string) {
 	for i := 0; i < 100; i++ {
@@ -179,15 +227,18 @@ func parseBits(bits string) (s soundSelection, e error) {
 	return s, nil
 }
 func readDump(path string) (keyboardDump, error) {
+	info, e := os.Stat(path)
+	if e != nil {
+		return nil, e
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxTransfer {
+		return nil, fmt.Errorf("Unsupported file")
+	}
 	data, e := os.ReadFile(path)
 	if e != nil {
 		return nil, e
 	}
-	messages, e := splitSysEx(data)
-	if e != nil {
-		return nil, e
-	}
-	return parseDump(messages)
+	return parseBackup(data)
 }
 func main() {
 	result, e := runCore(os.Args[1:])
