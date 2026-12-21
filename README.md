@@ -33,7 +33,7 @@ Back up your keyboard before you send anything to it.
 4. The app reads all programs, combinations, drum kits, Multi and Global settings. This takes about 20 seconds.
 5. Check what you want to keep and save it as a `.syx` file. **Send SYX file** writes it back later.
 
-Reading uses only the dump requests documented in the Korg X5D manual and never changes the keyboard. Sounds that you edited but did not write to memory are not included. For a safe backup, keep everything selected. If you save only some of the programs or combinations, sending the file back writes only those slots.
+Reading uses only the dump requests documented in the Korg X5D manual and never changes the keyboard. Sounds that you edited but did not write to memory are not included, and neither are the MIDI channel and the memory protection settings, because the keyboard does not send them. For a safe backup, keep everything selected. If you save only some of the programs or combinations, sending the file back writes only those slots.
 
 With only one cable, or for other data, use **Start receiving** and start the data dump on the keyboard.
 

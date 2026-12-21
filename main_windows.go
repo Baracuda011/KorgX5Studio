@@ -1565,7 +1565,7 @@ func reviewBackup() {
 		reviewExtras = append(reviewExtras, "Multi setup")
 	}
 	if dump.hasGlobal() {
-		reviewExtras = append(reviewExtras, "Global settings (MIDI channel, tuning, protection...)")
+		reviewExtras = append(reviewExtras, "Global settings (tuning, transpose, pedals, scales, curves)")
 	}
 	previewActive = true
 	sounds, action := openReview(dump.legacyLayout(), fmt.Sprintf("Contents of the keyboard  |  MIDI channel %d", readChannel))

@@ -265,7 +265,7 @@ static NSString *Digest(NSData *data){unsigned char h[CC_SHA256_DIGEST_LENGTH];C
  NSDictionary *r=[self core:@"inspect-backup" data:self.readReplies more:@[]];
  if(r[@"error"]){[self log:[NSString stringWithFormat:@"ERROR: %@",r[@"error"]]];[self alert:r[@"error"]];return;}
  BOOL multi=[r[@"multi"] boolValue],global=[r[@"global"] boolValue];NSMutableArray *extras=[NSMutableArray array];
- if(multi)[extras addObject:@"Multi setup"];if(global)[extras addObject:@"Global settings (MIDI channel, tuning, protection…)"];
+ if(multi)[extras addObject:@"Multi setup"];if(global)[extras addObject:@"Global settings (tuning, transpose, pedals, scales, curves)"];
  NSString *bits=nil;
  if([self review:@"Contents of the keyboard" info:@"Choose what to save. Combinations need their programs and drum kits. For a safe backup, keep everything selected." data:r extras:extras buttons:@[@"Save selected…",@"Cancel"] bits:&bits]!=NSAlertFirstButtonReturn){[self log:@"Backup cancelled. Nothing was saved."];return;}
  // The core expects 203 bits: a part that was not received is never selected.

@@ -113,7 +113,7 @@ func buildBackup(k keyboardDump, sel backupSelection) ([]byte, error) {
 	if sel.Multi {
 		out = append(append(out, k[0x55]...), k[0x68]...)
 	}
-	// Global settings go last: they can change the MIDI channel and would cut off the rest of a restore.
+	// Global settings go last, as in the reference bank. They hold tuning, transpose, pedals, scales and curves.
 	if sel.Global {
 		out = append(out, k[0x51]...)
 	}
