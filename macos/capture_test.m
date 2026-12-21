@@ -283,6 +283,55 @@ int main(void) {
    Check(same && !app.linkTest && !app.inputPort && [said containsString:c[0]], [NSString stringWithFormat:@"connection test: %@", c[0]]);
   }
 
+  // A restore: test, transfer, reading, comparison. The virtual keyboard answers every step.
+  NSString *file = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".syx"]];
+  [memory writeToFile:file atomically:YES];
+  NSMutableData *changed = [replies[5] mutableCopy];
+  ((UInt8 *)changed.mutableBytes)[10] ^= 1;
+  __block BOOL restored = NO;
+  app.onRestoreDone = ^(BOOL ok, NSString *result) { restored = ok; said = result; };
+  NSDictionary *plan = [app core:@[@"build-restore", file, all, @"1"]];
+  Check([plan[@"messages"] count] == 6, @"a restore plan holds all six parts");
+  // The first restore writes everything. The others write only drum kits, Multi and Global settings, to save time.
+  NSString *few = [[@"" stringByPaddingToLength:200 withString:@"0" startingAtIndex:0] stringByAppendingString:@"111"];
+  NSMutableData *fewParts = [replies[0] mutableCopy];
+  for (int i = 3; i < 6; i++) [fewParts appendData:replies[i]];
+  for (NSArray *c in @[@[@"matches the backup", identity, mode, good, replies[5]], @[@"Different: Global settings", identity, mode, good, changed], @[@"REFUSED", identity, mode, bad], @[@"Nothing was written"]]) {
+   said = nil;
+   restored = NO;
+   @synchronized (arrived) { [arrived setLength:0]; }
+   BOOL full = [c[0] hasPrefix:@"matches"];
+   NSData *written = full ? memory : fewParts;
+   NSString *bits = full ? all : few;
+   [app beginRestore:file bits:bits plan:full ? plan : [app core:@[@"build-restore", file, few, @"1"]] pause:10];
+   for (NSUInteger i = 1; i <= 2 && i < c.count; i++) {
+    WaitFor(5, ^BOOL { @synchronized (arrived) { return arrived.length >= (i == 1 ? 6 : 13); } });
+    Play(source, c[i]);
+   }
+   WaitFor(12, ^BOOL { return !app.linkTest; });
+   if (c.count > 3) {
+    NSData *status = c[3];
+    for (NSUInteger sent = 0; sent < 6 && app.sending && !app.reading; sent++) {
+     WaitFor(20, ^BOOL { return app.reading || !app.sending || app.waiting || app.driverDone; });
+     Play(source, status);
+     WaitFor(20, ^BOOL { return app.reading || !app.sending || app.index > sent; });
+    }
+    WaitFor(20, ^BOOL { return app.reading || !app.restoring; });
+    BOOL same;
+    @synchronized (arrived) { same = arrived.length >= 13 + written.length && [[arrived subdataWithRange:NSMakeRange(13, written.length)] isEqualToData:written]; }
+    if (status == good) Check(same, full ? @"a restore sends exactly the backup" : @"a partial restore sends exactly the selected parts");
+   }
+   for (NSUInteger i = 0; i < 6 && app.reading; i++) {
+    NSUInteger before = 13 + written.length;
+    WaitFor(5, ^BOOL { @synchronized (arrived) { return arrived.length >= before + 7 * (i + 1); } });
+    Play(source, i == 5 ? c[4] : replies[i]);
+   }
+   WaitFor(10, ^BOOL { return !app.restoring; });
+   Check(!app.restoring && !app.sending && !app.inputPort && restored == full && [said containsString:c[0]], [NSString stringWithFormat:@"restore result: %@", said]);
+   if (c.count == 1) @synchronized (arrived) { Check(arrived.length == 13, @"nothing is written when the keyboard does not answer"); }
+  }
+  [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+
   MIDIEndpointDispose(destination);
   MIDIEndpointDispose(source);
   MIDIClientDispose(client);

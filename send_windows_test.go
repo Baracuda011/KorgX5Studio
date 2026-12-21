@@ -241,3 +241,79 @@ func TestConnectionTestThroughWindowsMIDI(t *testing.T) {
 	test("channel 3", []byte{0xf0, 0x7e, 2, 6, 2, 0x42, 0x36, 0, 0, 0, 0, 0, 0, 0, 0xf7})
 	test("The keyboard did not answer")
 }
+
+// A fake keyboard answers every step. Nothing may be written unless it answers first, and only a
+// comparison with the memory after the transfer counts as success.
+func TestRestoreThroughWindowsMIDI(t *testing.T) {
+	port := openSynthesizer(t)
+	openReplyInput = func(uintptr) error { return nil }
+	var good bool
+	var last string
+	onRestoreDone = func(ok bool, result string) { good, last = ok, result }
+	defer func() { openReplyInput, onRestoreDone = startAckInput, showRestore }()
+	memory := fakeKeyboard(t, 4)
+	_, backup := fakeDump(t, 1) // made on another channel
+	damaged := map[byte][]byte{}
+	for request, m := range memory {
+		damaged[request] = append([]byte(nil), m...)
+	}
+	damaged[0x1c][8] ^= 1
+	sel := backupSelection{Multi: true, Global: true}
+	sel.DrumPair = true
+	messages, e := restoreMessages(backup, sel, 4)
+	if e != nil || len(messages) != 4 {
+		t.Fatal(e, len(messages))
+	}
+	status := func(code byte) []byte { return []byte{0xf0, 0x42, 0x33, 0x36, code, 0xf7} }
+	run := func(want string, ok, connected bool, code byte, after map[byte][]byte, chosen backupSelection) {
+		good, last = !ok, ""
+		written := 0
+		beginRestore(&restoreJob{id: port, ch: 4, delayMS: 10, name: "test", dump: backup, sel: chosen, messages: messages})
+		answered := -1
+		phase := ""
+		pumpUntil(t, 60*time.Second, func() bool {
+			now := map[bool]string{true: "read", false: "send"}[reading]
+			if linkTest {
+				now = "test"
+			}
+			if now != phase {
+				phase, answered = now, -1
+			}
+			if !busy() || !outSubmitted || outIndex <= answered || outIndex >= len(outMessages) {
+				return restore == nil
+			}
+			switch phase {
+			case "test":
+				if gate.expected != 0 && connected {
+					answered = outIndex
+					processAckBytes([][]byte{{0xf0, 0x7e, 3, 6, 2, 0x42, 0x36, 0, 0, 0, 0, 0, 0, 0, 0xf7}, {0xf0, 0x42, 0x33, 0x36, 0x42, 2, 0, 0, 4, 0xf7}}[outIndex])
+				}
+			case "send":
+				if outOffset == 0 && outHeader != 0 {
+					answered = outIndex
+					written++
+					processAckBytes(status(code))
+				}
+			case "read":
+				if gate.expected == dumpItems[outIndex].reply {
+					answered = outIndex
+					processAckBytes(after[dumpItems[outIndex].request])
+				}
+			}
+			return restore == nil
+		})
+		pumpUntil(t, 10*time.Second, idle)
+		if good != ok || !strings.Contains(last, want) || linkTest || reading || replyInput || transferLocked {
+			t.Fatal(want, good, last, transferLog.String())
+		}
+		if !connected && written != 0 {
+			t.Fatal("written without a connection")
+		}
+		t.Log(want)
+	}
+	run("everything matches the backup", true, true, 0x23, memory, sel)
+	run("Nothing was written", false, false, 0x23, memory, sel)
+	run("REFUSED", false, true, 0x24, memory, sel)
+	sel.Programs[0] = true
+	run("Different: Program A00", false, true, 0x23, damaged, sel)
+}

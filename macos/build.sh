@@ -17,6 +17,7 @@ plutil -lint "$app/Contents/Info.plist"
 # The GPL text ships with the app. Copy it before signing so the signature covers it.
 mkdir -p "$app/Contents/Resources"
 cp LICENSE "$app/Contents/Resources/LICENSE"
+cp macos/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 # Ad-hoc signature for local testing, not Developer ID signing/notarization.
 codesign --force --sign - "$app/Contents/MacOS/korg-core"
 codesign --force --sign - "$app"
