@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,7 +14,7 @@ import (
 // JSON command bridge for the native macOS frontend. No network or external services.
 func runCore(args []string) (any, error) {
 	if len(args) < 2 {
-		return nil, fmt.Errorf("usage: inspect PATH | convert PATH CHANNEL SELECTION | split PATH | requests CHANNEL | inspect-backup PATH | build-backup PATH SELECTION")
+		return nil, fmt.Errorf("usage: inspect PATH | convert PATH CHANNEL SELECTION | split PATH | requests CHANNEL | test-requests CHANNEL | test-result CHANNEL HEARD IDENTITY MODE | send-result LISTENED EXPECTED CONFIRMED REFUSED | inspect-backup PATH | build-backup PATH SELECTION")
 	}
 	switch args[0] {
 	case "inspect":
@@ -33,6 +34,45 @@ func runCore(args []string) (any, error) {
 			items = append(items, map[string]any{"name": d.name, "message": d.message(ch), "reply": d.reply, "bytes": d.wireSize(), "optional": d.optional})
 		}
 		return map[string]any{"items": items, "help": noReplyHelp}, nil
+	case "test-requests":
+		ch, e := strconv.Atoi(args[1])
+		if e != nil || ch < 1 || ch > 16 {
+			return nil, fmt.Errorf("Invalid MIDI channel")
+		}
+		return map[string]any{"messages": testRequests(ch), "wait": testStepMS}, nil
+	case "test-result": // replies in hexadecimal, empty when missing
+		if len(args) != 5 {
+			return nil, fmt.Errorf("expected channel, heard and two replies")
+		}
+		ch, e := strconv.Atoi(args[1])
+		if e != nil {
+			return nil, e
+		}
+		var replies [2][]byte
+		for i := range replies {
+			m, e := hex.DecodeString(args[3+i])
+			if e != nil {
+				return nil, e
+			}
+			if isTestReply(i, m) {
+				replies[i] = m
+			}
+		}
+		ok, result := testResult(ch, replies[0], replies[1], args[2] == "1")
+		return map[string]any{"ok": ok, "result": result}, nil
+	case "send-result":
+		if len(args) != 5 {
+			return nil, fmt.Errorf("expected four numbers")
+		}
+		var n [4]int
+		for i := range n {
+			v, e := strconv.Atoi(args[1+i])
+			if e != nil {
+				return nil, e
+			}
+			n[i] = v
+		}
+		return map[string]any{"result": sendResult(n[0] == 1, n[1], n[2], n[3])}, nil
 	case "inspect-backup":
 		k, e := readDump(args[1])
 		if e != nil {

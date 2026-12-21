@@ -85,7 +85,7 @@ func TestSendThroughWindowsMIDI(t *testing.T) {
 	messages, total := testMessages()
 	for _, slow := range []bool{false, true} {
 		start := time.Now()
-		beginSend(port, 0, messages, "test", 10, false, slow)
+		beginSend(port, 0, messages, "test", 10, false, false, slow)
 		pumpUntil(t, 30*time.Second, idle)
 		elapsed := time.Since(start)
 		if transferLocked || outIndex != len(messages) || outBytes != total || outOffset != 0 {
@@ -97,7 +97,7 @@ func TestSendThroughWindowsMIDI(t *testing.T) {
 		t.Logf("slow=%t: %d bytes in %s", slow, total, elapsed.Round(time.Millisecond))
 	}
 	// Stop in the middle of a message must leave the driver usable.
-	beginSend(port, 0, messages, "test", 10, false, true)
+	beginSend(port, 0, messages, "test", 10, false, false, true)
 	pumpUntil(t, 10*time.Second, func() bool { return outIndex == 2 && outOffset > 500 })
 	stopTransfer()
 	pumpUntil(t, 10*time.Second, idle)
@@ -117,7 +117,7 @@ func TestInterruptedSendThroughWindowsMIDI(t *testing.T) {
 	messages, total := testMessages()
 	for _, gap := range []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second} {
 		start := time.Now()
-		beginSend(port, 0, messages, "test", 10, false, true)
+		beginSend(port, 0, messages, "test", 10, false, false, true)
 		for _, at := range []struct{ index, offset int }{{1, 400}, {2, 1500}} {
 			pumpUntil(t, 10*time.Second, func() bool { return outIndex == at.index && outOffset > at.offset })
 			time.Sleep(gap) // blocks the window thread
@@ -182,4 +182,62 @@ func TestReadKeyboardThroughWindowsMIDI(t *testing.T) {
 			t.Fatal(name, finished, outIndex, transferLog.String())
 		}
 	}
+}
+
+// Without strict confirmation the replies must never change what is sent, only the result.
+func TestReplyListeningThroughWindowsMIDI(t *testing.T) {
+	port := openSynthesizer(t)
+	defer func() { openReplyInput = startAckInput }()
+	openReplyInput = func(uintptr) error { return nil }
+	// A drum dump addressed to a Korg: the synthesizer ignores it.
+	messages := [][]byte{make([]byte, 967), make([]byte, 967)}
+	for _, m := range messages {
+		m[0], m[1], m[2], m[3], m[4], m[966] = 0xf0, 0x42, 0x30, 0x36, 0x52, 0xf7
+	}
+	reply := func(code byte) []byte { return []byte{0xf0, 0x42, 0x30, 0x36, code, 0xf7} }
+	transfer := func(want string, replies ...[]byte) {
+		beginSend(port, 0, messages, "test", 10, false, true, false)
+		start := time.Now()
+		pumpUntil(t, 20*time.Second, func() bool { return outWaiting || !busy() })
+		for _, r := range replies {
+			processAckBytes(r)
+		}
+		pumpUntil(t, 20*time.Second, idle)
+		if transferLocked || replyInput || outIndex != 2 || outBytes != 2*967 || !strings.Contains(transferLog.String(), want) {
+			t.Fatal(want, outIndex, transferLog.String())
+		}
+		t.Logf("%s after %s", want, time.Since(start).Round(time.Millisecond))
+	}
+	transfer("confirmed all 2", reply(0x23), []byte{0xf0, 0x7e, 0, 6, 2, 0xf7}, reply(0x23))
+	transfer("REFUSED 1 of 2", reply(0x24), reply(0x23))
+	transfer("no answer from the keyboard")
+	openReplyInput = func(uintptr) error { return os.ErrPermission }
+	transfer("UNVERIFIED")
+}
+
+func TestConnectionTestThroughWindowsMIDI(t *testing.T) {
+	port := openSynthesizer(t)
+	var last string
+	onTestDone = func(_ bool, result string) { last = result }
+	openReplyInput = func(uintptr) error { return nil }
+	defer func() { openReplyInput, onTestDone = startAckInput, showTest }()
+	test := func(want string, answers ...[]byte) {
+		last = ""
+		beginTest(port, 0, 1)
+		answered := -1
+		pumpUntil(t, 20*time.Second, func() bool {
+			if busy() && outSubmitted && gate.expected != 0 && outIndex > answered && outIndex < len(answers) {
+				answered = outIndex
+				processAckBytes(answers[outIndex])
+			}
+			return !busy()
+		})
+		if linkTest || replyInput || ackMode || !strings.Contains(last, want) {
+			t.Fatal(want, last, transferLog.String())
+		}
+	}
+	mode := []byte{0xf0, 0x42, 0x30, 0x36, 0x42, 2, 0, 0, 4, 0xf7}
+	test("Connection OK", []byte{0xf0, 0x7e, 0, 6, 2, 0x42, 0x36, 0, 0, 0, 0, 0, 0, 0, 0xf7}, mode)
+	test("channel 3", []byte{0xf0, 0x7e, 2, 6, 2, 0x42, 0x36, 0, 0, 0, 0, 0, 0, 0, 0xf7})
+	test("The keyboard did not answer")
 }

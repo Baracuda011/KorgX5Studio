@@ -101,6 +101,7 @@ int main(void) {
   NSInteger index = [app.sources indexOfObject:@(source)];
   if (index == NSNotFound) { Check(NO, @"app lists the virtual source"); return 1; }
   [app.inputs selectItemAtIndex:index];
+  Check([app driver:source].length>0, [NSString stringWithFormat:@"driver of an endpoint can be read: %@", [app driver:source]]);
 
   // Same three message sizes as a full bank dump: drum kits, combinations, programs.
   NSMutableData *dump = [NSMutableData data];
@@ -235,6 +236,52 @@ int main(void) {
   const UInt8 refusal[] = {0xf0, 0x42, 0x30, 0x36, 0x24, 0xf7};
   AnswerRequests(app, source, arrived, @[replies[0], [NSData dataWithBytes:refusal length:6]]);
   Check(finished == 1 && !app.reading && !app.sending && app.index == 1, @"reading stops when the keyboard refuses");
+
+  // Without strict confirmation the app still counts replies, and they never change what is sent.
+  app.slow.state = NSControlStateValueOff;
+  UInt8 answer[] = {0xf0, 0x42, 0x30, 0x36, 0x23, 0xf7};
+  NSData *good = [NSData dataWithBytes:answer length:6];
+  answer[4] = 0x24;
+  NSData *bad = [NSData dataWithBytes:answer length:6];
+  NSArray<NSData *> *two = @[Message(967, 0x52), Message(967, 0x52)];
+  NSMutableData *both = [NSMutableData dataWithData:two[0]];
+  [both appendData:two[1]];
+  NSArray *cases = @[@[@"confirmed all 2", good, good], @[@"REFUSED 1 of 2", bad, good], @[@"no answer from the keyboard"]];
+  for (NSArray *c in cases) {
+   @synchronized (arrived) { [arrived setLength:0]; }
+   [app startSending:two ackCodes:@[@0x23, @0x23] name:@"test" delay:10];
+   WaitFor(10, ^BOOL { return app.waiting; });
+   for (NSUInteger i = 1; i < c.count; i++) Play(source, c[i]);
+   WaitFor(8, ^BOOL { return !app.sending; });
+   NSString *log = app.activity.string;
+   NSString *last = [log substringFromIndex:log.length > 700 ? log.length - 700 : 0];
+   BOOL same;
+   @synchronized (arrived) { same = [arrived isEqualToData:both]; }
+   Check(!app.sending && !app.inputPort && same && [last containsString:c[0]], [NSString stringWithFormat:@"result after a send without strict confirmation: %@", c[0]]);
+  }
+
+  // The connection test sends only two questions and explains every combination of answers.
+  const UInt8 ask[] = {0xf0, 0x7e, 0x7f, 6, 1, 0xf7, 0xf0, 0x42, 0x30, 0x36, 0x12, 0, 0xf7};
+  UInt8 who[] = {0xf0, 0x7e, 0, 6, 2, 0x42, 0x36, 0, 0, 0, 0, 0, 0, 0, 0xf7};
+  const UInt8 modeNow[] = {0xf0, 0x42, 0x30, 0x36, 0x42, 2, 0, 0, 4, 0xf7}, key[] = {0x90, 60, 64};
+  NSData *identity = [NSData dataWithBytes:who length:sizeof(who)];
+  who[2] = 2;
+  NSData *third = [NSData dataWithBytes:who length:sizeof(who)], *mode = [NSData dataWithBytes:modeNow length:sizeof(modeNow)], *note = [NSData dataWithBytes:key length:sizeof(key)];
+  __block NSString *said = nil;
+  app.onTestDone = ^(BOOL ok, NSString *result) { said = result; };
+  for (NSArray *c in @[@[@"Connection OK", identity, mode], @[@"channel 3", third], @[@"Data arrives from the keyboard", note], @[@"The keyboard did not answer"]]) {
+   said = nil;
+   @synchronized (arrived) { [arrived setLength:0]; }
+   [app beginTest];
+   for (NSUInteger i = 1; i < c.count; i++) {
+    WaitFor(5, ^BOOL { @synchronized (arrived) { return arrived.length >= (i == 1 ? 6 : 13); } });
+    Play(source, c[i]);
+   }
+   WaitFor(12, ^BOOL { return !app.sending; });
+   BOOL same;
+   @synchronized (arrived) { same = [arrived isEqualToData:[NSData dataWithBytes:ask length:sizeof(ask)]]; }
+   Check(same && !app.linkTest && !app.inputPort && [said containsString:c[0]], [NSString stringWithFormat:@"connection test: %@", c[0]]);
+  }
 
   MIDIEndpointDispose(destination);
   MIDIEndpointDispose(source);
