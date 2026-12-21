@@ -71,7 +71,7 @@ func sendResult(listened bool, expected, confirmed, refused int) string {
 	case confirmed >= expected:
 		return fmt.Sprintf("The keyboard confirmed all %d messages.", expected)
 	case confirmed > 0:
-		return fmt.Sprintf("WARNING: the keyboard confirmed only %d of %d messages. Some data was probably lost: use slow mode and a Transfer Delay of at least 250 ms.", confirmed, expected)
+		return fmt.Sprintf("WARNING: the keyboard confirmed only %d of %d messages. Some data was probably lost: use slow mode and a pause between messages of at least 250 ms.", confirmed, expected)
 	}
 	return "WARNING: no answer from the keyboard, so it is not known if the data arrived. This is normal if MIDI OUT of the keyboard is not connected. Check the sounds on the keyboard. If they did not change, use Test connection, then send again in slow mode with processing confirmation off."
 }
