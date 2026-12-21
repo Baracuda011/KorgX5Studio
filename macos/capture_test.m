@@ -45,6 +45,26 @@ static void Play(MIDIEndpointRef source, NSData *data) {
  }
 }
 
+// A keyboard reply with valid packed data: the first byte of every group of eight holds the high bits, here zero.
+static NSData *Reply(NSUInteger length, UInt8 command, NSUInteger header) {
+ NSMutableData *m = [NSMutableData dataWithLength:length];
+ UInt8 *b = m.mutableBytes;
+ b[0] = 0xf0; b[1] = 0x42; b[2] = 0x30; b[3] = 0x36; b[4] = command; b[length - 1] = 0xf7;
+ for (NSUInteger i = header; i < length - 1; i++) if ((i - header) % 8) b[i] = (UInt8)(32 + i * 37 % 90);
+ return m;
+}
+
+// Answers each read request once, as the keyboard does, until the reading ends.
+static void AnswerRequests(Studio *app, MIDIEndpointRef source, NSMutableData *arrived, NSArray<NSData *> *replies) {
+ @synchronized (arrived) { [arrived setLength:0]; }
+ [app beginRead];
+ for (NSUInteger i = 0; i < replies.count && app.sending; i++) {
+  WaitFor(5, ^BOOL { if (!app.sending) return YES; @synchronized (arrived) { return arrived.length >= 7 * (i + 1); } });
+  if (app.sending) Play(source, replies[i]);
+ }
+ WaitFor(5, ^BOOL { return !app.sending; });
+}
+
 // Sends three messages to the virtual instrument and returns the time it took.
 static NSTimeInterval SendAll(Studio *app, NSArray<NSData *> *messages, BOOL slow) {
  app.slow.state = slow ? NSControlStateValueOn : NSControlStateValueOff;
@@ -190,6 +210,31 @@ int main(void) {
   @synchronized (arrived) {
    Check(!app.sending && !app.inFlight && !app.awake && [arrived isEqualToData:[expected subdataWithRange:NSMakeRange(0, 975)]], [NSString stringWithFormat:@"stop during a slow send ends after a complete message: %lu bytes", (unsigned long)arrived.length]);
   }
+
+  // Reading the keyboard: documented requests in order, then a backup with exactly the received bytes.
+  NSArray<NSData *> *replies = @[Reply(967, 0x52, 6), Reply(15550, 0x4d, 6), Reply(18750, 0x4c, 6), Reply(41, 0x55, 6), Reply(244, 0x68, 5), Reply(39, 0x51, 6)];
+  NSMutableData *memory = [NSMutableData data], *requests = [NSMutableData data];
+  for (NSData *m in replies) [memory appendData:m];
+  const UInt8 codes[] = {0x0d, 0x1d, 0x1c, 0x06, 0x33, 0x0e};
+  for (int i = 0; i < 6; i++) { UInt8 m[] = {0xf0, 0x42, 0x30, 0x36, codes[i], 0, 0xf7}; [requests appendBytes:m length:sizeof(m)]; }
+  __block int finished = 0;
+  app.onReadDone = ^{ finished++; };
+  AnswerRequests(app, source, arrived, replies);
+  @synchronized (arrived) { Check([arrived isEqualToData:requests], @"reading sends only the six documented requests"); }
+  Check(finished == 1 && !app.reading && [app.readReplies isEqualToData:memory], [NSString stringWithFormat:@"reading keeps every byte: %lu of %lu", (unsigned long)app.readReplies.length, (unsigned long)memory.length]);
+  NSString *all = [@"" stringByPaddingToLength:203 withString:@"1" startingAtIndex:0];
+  NSString *none = [@"" stringByPaddingToLength:202 withString:@"0" startingAtIndex:0];
+  Check([[app buildBackup:all] isEqualToData:memory], @"full backup contains exactly the received data");
+  Check([[app buildBackup:[none stringByAppendingString:@"1"]] isEqualToData:replies[5]], @"backup of the global settings only");
+  NSData *oneProgram = [app buildBackup:[@"1" stringByAppendingString:none]];
+  Check(oneProgram.length == 210, [NSString stringWithFormat:@"backup of one program: %lu bytes", (unsigned long)oneProgram.length]);
+
+  // Lost data or a refusal must never look like a finished backup.
+  AnswerRequests(app, source, arrived, @[Reply(959, 0x52, 6)]);
+  Check(finished == 1 && !app.reading && !app.sending && app.index == 0, @"reading stops when the cable loses data");
+  const UInt8 refusal[] = {0xf0, 0x42, 0x30, 0x36, 0x24, 0xf7};
+  AnswerRequests(app, source, arrived, @[replies[0], [NSData dataWithBytes:refusal length:6]]);
+  Check(finished == 1 && !app.reading && !app.sending && app.index == 1, @"reading stops when the keyboard refuses");
 
   MIDIEndpointDispose(destination);
   MIDIEndpointDispose(source);

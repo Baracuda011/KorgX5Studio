@@ -1,6 +1,6 @@
 # Korg X5 Studio
 
-Offline conversion and bidirectional SysEx transfer for Korg X5D. Unofficial project, not affiliated with Korg. Current version: 0.8.1. The macOS app is a preview: it is built and tested in CI, but not yet with a real instrument.
+Offline conversion and bidirectional SysEx transfer for Korg X5D. Unofficial project, not affiliated with Korg. Current version: 0.9.0. The macOS app is a preview: it is built and tested in CI, but not yet with a real instrument.
 
 ## Download and install
 
@@ -25,6 +25,20 @@ The apps are not signed with a paid certificate yet, so the system shows a warni
 
 Back up your keyboard before you send anything to it.
 
+## Back up your keyboard
+
+1. Connect both MIDI cables: keyboard OUT to interface IN, and keyboard IN to interface OUT.
+2. On the keyboard, enable System Exclusive (**EX: ENA**) in GLOBAL mode and note its MIDI channel.
+3. In the app, select the MIDI output, the MIDI input and the same MIDI channel, then choose **Back up keyboard**.
+4. The app reads all programs, combinations, drum kits, Multi and Global settings. This takes about 20 seconds.
+5. Check what you want to keep and save it as a `.syx` file. **Send SYX file** writes it back later.
+
+Reading uses only the dump requests documented in the Korg X5D manual and never changes the keyboard. Sounds that you edited but did not write to memory are not included. For a safe backup, keep everything selected. If you save only some of the programs or combinations, sending the file back writes only those slots.
+
+With only one cable, or for other data, use **Start receiving** and start the data dump on the keyboard.
+
+Reading is tested with a simulated keyboard, not yet with a real one.
+
 ## Cheap USB MIDI cables
 
 Some inexpensive USB MIDI cables cannot store a long SysEx message. They lose part of it when a computer sends faster than the MIDI connection can carry it. The keyboard then reports an error, or sounds end up wrong. If that happens:
@@ -41,6 +55,7 @@ Slow mode is tested with virtual MIDI devices, not yet with a real cheap cable.
 - Legacy `.X5` and `.05R` 30,891-byte bank layout, 100 programs, 100 combinations, two drum kits together.
 - Review and select individual sounds, keep original memory slots. Full-bank output retains the tested reference bytes.
 - Batch conversion and drag-and-drop; save alongside each source, never overwrite existing files.
+- Keyboard backup: reads the whole memory and saves the sounds and settings you select.
 - SysEx send/receive, adjustable transfer delay (10–60,000 ms, step 10), optional Korg acknowledgements disabled by default, persistent diagnostics.
 - Optional slow mode for interfaces that lose data, and a size check for received bank dumps.
 - No internet or cloud service required at runtime. Global and Multi settings excluded from legacy conversion. Arbitrary compatible `.syx` files may contain other settings.
@@ -57,6 +72,7 @@ Back up the instrument before sending. Selected combinations may depend on progr
 ## Structure
 
 - `core.go`: shared production conversion, validation, message splitting and acknowledgement rules, extracted from the Windows v0.8 source.
+- `backup.go`: shared read requests, reply checks and selective backup files.
 - `main_windows.go`: original Win32/WinMM frontend and transfer handling.
 - `main_other.go`: JSON bridge for the shared Go core on macOS (also usable as a CLI on Linux).
 - `macos/Studio.m`: native AppKit/CoreMIDI frontend. Uses the Go helper locally, not a web server. The legacy MIDI 1.0 byte-stream CoreMIDI API is intentional for this instrument.
@@ -101,7 +117,7 @@ Both platforms expose an Open log folder button. Logs stay local and may contain
 
 ## Known limitations
 
-Slow mode and the size check were not yet tested with a real instrument. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require testing on a real Mac and instrument. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
+Keyboard backup, slow mode and the size check were not yet tested with a real instrument. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require testing on a real Mac and instrument. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
 
 ## License
 

@@ -27,7 +27,7 @@ var previewActive bool
 var sources []string
 var lastConvertedSYX string
 
-const appVersion = "0.8.1"
+const appVersion = "0.9.0"
 
 const (
 	idChoose  = 101
@@ -378,7 +378,12 @@ var reviewRaw []byte
 var reviewTitle string
 var reviewClass *uint16
 
-const reviewRows = 201
+// A keyboard backup uses the same window with extra rows after the 201 sound rows.
+var reviewKeyboard bool
+var reviewExtras []string
+var reviewExtraResult []bool
+
+func reviewRows() int { return 201 + len(reviewExtras) }
 
 // LVITEMW prefix plus trailing fields; only text/state is requested.
 type lvItem struct {
@@ -455,7 +460,11 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 	case wmCreate:
 		reviewWin = h
 		reviewControl("STATIC", reviewTitle, 0, 0, 14, 12, 660, 38, 0)
-		reviewControl("STATIC", "Choose sounds to export. All are selected initially; use Clear all to start fresh.", 0, 0, 14, 53, 660, 22, 0)
+		hint, column := "Choose sounds to export. All are selected initially; use Clear all to start fresh.", "Original memory slot and sound name"
+		if reviewKeyboard {
+			hint, column = "Choose what to save. Everything is selected initially; use Clear all to start fresh.", "Keyboard memory slot and sound name"
+		}
+		reviewControl("STATIC", hint, 0, 0, 14, 53, 660, 22, 0)
 		reviewControl("BUTTON", "Select all", wsTab, 0, 14, 80, 100, 27, 301)
 		reviewControl("BUTTON", "Clear all", wsTab, 0, 122, 80, 100, 27, 302)
 		reviewControl("BUTTON", "Toggle programs", wsTab, 0, 230, 80, 144, 27, 303)
@@ -465,7 +474,7 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 			return ^uintptr(0)
 		}
 		send.Call(reviewList, 0x1036, 0x24, 0x24) // full-row selection and checkboxes
-		col := lvColumn{Mask: 6, Width: 620, Text: ptr("Original memory slot and sound name")}
+		col := lvColumn{Mask: 6, Width: 620, Text: ptr(column)}
 		v, _, _ := send.Call(reviewList, 0x1061, 0, uintptr(unsafe.Pointer(&col)))
 		runtime.KeepAlive(&col)
 		if int32(v) == -1 {
@@ -484,7 +493,19 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 				return ^uintptr(0)
 			}
 		}
-		reviewRange(0, reviewRows, true)
+		for i, label := range reviewExtras {
+			if !reviewInsert(i+201, label) {
+				return ^uintptr(0)
+			}
+		}
+		reviewRange(0, reviewRows(), true)
+		if reviewKeyboard {
+			reviewControl("STATIC", "Nothing was changed on the keyboard. The GM sounds are fixed and need no backup.", 0, 0, 14, 530, 660, 23, 0)
+			reviewControl("STATIC", "Combinations need their programs and drum kits. For a safe backup, keep everything selected.", 0, 0, 14, 553, 660, 37, 0)
+			reviewControl("BUTTON", "Save selected...", wsTab, 0, 14, 596, 178, 32, 306)
+			reviewControl("BUTTON", "Cancel", wsTab, 0, 204, 596, 120, 32, 307)
+			return 0
+		}
 		reviewControl("STATIC", "22 leading + 29 trailing bytes (unverified settings) excluded. Originals unchanged.", 0, 0, 14, 530, 660, 23, 0)
 		reviewControl("STATIC", "Partial exports preserve original slots. Combinations may need matching programs/drums.", 0, 0, 14, 553, 660, 37, 0)
 		reviewControl("BUTTON", "Convert selected", wsTab, 0, 14, 596, 178, 32, 306)
@@ -494,26 +515,36 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 	case wmCommand:
 		switch w & 0xffff {
 		case 301:
-			reviewRange(0, reviewRows, true)
+			reviewRange(0, reviewRows(), true)
 		case 302:
-			reviewRange(0, reviewRows, false)
+			reviewRange(0, reviewRows(), false)
 		case 303:
 			toggleReviewRange(1, 101)
 		case 304:
 			toggleReviewRange(101, 201)
 		case 306:
 			sel := reviewSelection()
-			if !sel.DrumPair && countSounds(sel.Programs)+countSounds(sel.Combinations) == 0 {
-				msgbox.Call(h, ptr("Select at least one sound or drum bank."), ptr("Nothing selected"), 0x30)
+			extras, anyExtra := make([]bool, len(reviewExtras)), false
+			for i := range extras {
+				extras[i] = getReviewCheck(i + 201)
+				anyExtra = anyExtra || extras[i]
+			}
+			if !anyExtra && !sel.DrumPair && countSounds(sel.Programs)+countSounds(sel.Combinations) == 0 {
+				msgbox.Call(h, ptr("Select at least one item."), ptr("Nothing selected"), 0x30)
 				return 0
 			}
 			np, nc := countSounds(sel.Programs), countSounds(sel.Combinations)
 			if (np > 0 && np < 100) || (nc > 0 && nc < 100) {
-				if r, _, _ := msgbox.Call(h, ptr("Partial export contains edit-mode and write commands for original slots. Back up the keyboard and do not play or change modes during transfer. Use processing confirmation if the instrument returns replies. Unselected slots are not written. Combinations may sound different without their source programs/drums. Continue?"), ptr("Selective export"), 0x34); r != 6 {
+				warning, caption := "Partial export contains edit-mode and write commands for original slots. Back up the keyboard and do not play or change modes during transfer. Use processing confirmation if the instrument returns replies. Unselected slots are not written. Combinations may sound different without their source programs/drums. Continue?", "Selective export"
+				if reviewKeyboard {
+					warning, caption = "This backup will contain only some of the programs or combinations. When you send it back, each selected sound is written to its original slot and the others stay unchanged. Combinations may sound different without their programs and drum kits. Continue?", "Partial backup"
+				}
+				if r, _, _ := msgbox.Call(h, ptr(warning), ptr(caption), 0x34); r != 6 {
 					return 0
 				}
 			}
 			reviewResult = sel
+			reviewExtraResult = extras
 			reviewAction = 1
 			u.NewProc("DestroyWindow").Call(h)
 		case 307:
@@ -539,10 +570,17 @@ func reviewProc(h uintptr, m uint32, w, l uintptr) uintptr {
 var reviewResult soundSelection
 
 func reviewLegacy(path string, raw []byte, i, n int) (soundSelection, int) {
+	reviewKeyboard, reviewExtras = false, nil
+	return openReview(raw, fmt.Sprintf("File %d of %d: %s  |  %d bytes", i, n, filepath.Base(path), len(raw)))
+}
+
+// openReview expects sounds in the legacy layout.
+func openReview(raw []byte, title string) (soundSelection, int) {
 	reviewRaw = raw
-	reviewTitle = fmt.Sprintf("File %d of %d: %s  |  %d bytes", i, n, filepath.Base(path), len(raw))
+	reviewTitle = title
 	reviewAction = 0
 	reviewResult = soundSelection{}
+	reviewExtraResult = nil
 	if reviewClass == nil {
 		reviewClass = syscall.StringToUTF16Ptr("KorgX5SoundReview")
 		cursor, _, _ := u.NewProc("LoadCursorW").Call(0, 32512)
@@ -640,6 +678,10 @@ func wndproc(h uintptr, m uint32, w, l uintptr) uintptr {
 		case idReceive:
 			if !busy() {
 				startReceive()
+			}
+		case idBackup:
+			if !busy() {
+				startBackup()
 			}
 		case idStop:
 			stopTransfer()
@@ -760,11 +802,12 @@ const (
 	idStop      = 204
 	idSave      = 205
 	idDelaySpin = 206
+	idBackup    = 207
 	idOpenLog   = 208
 )
 
 var mm = syscall.NewLazyDLL("winmm.dll")
-var inBox, outBox, delayBox, sendButton, receiveButton, stopButton, saveButton, refreshButton uintptr
+var inBox, outBox, delayBox, sendButton, receiveButton, backupButton, stopButton, saveButton, refreshButton uintptr
 var delaySpin uintptr
 var delaySpinReady bool
 var inIDs, outIDs []uintptr
@@ -790,6 +833,13 @@ var gate processingGate
 var ackBytes []byte
 var confirmedCount int
 var ackDeadline time.Time
+
+// Reading the keyboard sends one request at a time and waits for its reply, with the same
+// transport and reply input as a confirmed send.
+var reading, readDone bool
+var readChannel int
+var readReplies [][]byte
+var openReplyInput, onReadDone = startAckInput, reviewBackup
 
 type midiHeader struct {
 	Data             uintptr
@@ -893,6 +943,7 @@ func updateButtons() {
 	idle := !busy() && !transferLocked
 	enable(sendButton, idle && len(outIDs) > 0)
 	enable(receiveButton, idle && len(inIDs) > 0)
+	enable(backupButton, idle && len(inIDs) > 0 && len(outIDs) > 0)
 	enable(refreshButton, idle)
 	enable(inBox, idle)
 	enable(outBox, idle)
@@ -915,18 +966,19 @@ func setupMidiUI() {
 	setupDelaySpin()
 	control("STATIC", "ms (10-60000)", 0, 0, 338, 323, 180, 22, 0)
 	sendButton = control("BUTTON", "Send SYX file...", wsTab, 0, 26, 360, 190, 33, idSend)
-	receiveButton = control("BUTTON", "Start receiving", wsTab, 0, 230, 360, 190, 33, idReceive)
+	backupButton = control("BUTTON", "Back up keyboard...", wsTab, 0, 230, 360, 190, 33, idBackup)
 	stopButton = control("BUTTON", "Stop transfer", wsTab, 0, 434, 360, 190, 33, idStop)
-	saveButton = control("BUTTON", "Save received SYX...", wsTab, 0, 26, 404, 190, 33, idSave)
-	control("BUTTON", "Open log folder", wsTab, 0, 230, 404, 190, 33, idOpenLog)
-	slowCheck = control("BUTTON", "Slow mode for cheap MIDI cables", wsTab|3, 0, 434, 408, 222, 24, 210)
-	ackCheck = control("BUTTON", "Require Korg processing confirmation (optional; both MIDI cables)", wsTab|3, 0, 26, 442, 620, 24, 209)
+	receiveButton = control("BUTTON", "Start receiving", wsTab, 0, 26, 404, 190, 33, idReceive)
+	saveButton = control("BUTTON", "Save received SYX...", wsTab, 0, 230, 404, 190, 33, idSave)
+	control("BUTTON", "Open log folder", wsTab, 0, 434, 404, 190, 33, idOpenLog)
+	ackCheck = control("BUTTON", "Require Korg processing confirmation (optional; both MIDI cables)", wsTab|3, 0, 26, 442, 390, 24, 209)
+	slowCheck = control("BUTTON", "Slow mode for cheap MIDI cables", wsTab|3, 0, 434, 442, 222, 24, 210)
 	if defaultRequireConfirmation {
 		send.Call(ackCheck, 0xf1, 1, 0)
 	} else {
 		send.Call(ackCheck, 0xf1, 0, 0)
 	}
-	control("STATIC", "Receive: start capture, trigger a data dump, stop and save. Back up before sending.", 0, 0, 26, 471, 620, 24, 0)
+	control("STATIC", "Back up needs both MIDI cables. Start receiving records a dump that you start on the keyboard.", 0, 0, 26, 471, 620, 24, 0)
 }
 
 // WinMM device names: both capability structures begin with MID/PID/version and 32 UTF-16 chars.
@@ -998,6 +1050,7 @@ func lockTransfer(e error) {
 	killTimer(12)
 	killTimer(13)
 	ackMode = false
+	reading = false
 	logLine("Driver cleanup failed: %v. Close and restart the application before another transfer.", e)
 	updateButtons()
 }
@@ -1128,6 +1181,7 @@ func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int,
 	h, e := openMidi("midiOutOpen", id)
 	if e != nil {
 		logLine("%v", e)
+		endRead()
 		return
 	}
 	hOut = h
@@ -1136,12 +1190,14 @@ func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int,
 	gate = processingGate{}
 	ackBytes = nil
 	if ackMode {
-		if e := startAckInput(inputID); e != nil {
+		if e := openReplyInput(inputID); e != nil {
 			logLine("Cannot start confirmation input: %v. Nothing sent.", e)
 			finishOutput()
 			return
 		}
-		logLine("Korg processing confirmation enabled: %s", selectedName(inBox))
+		if !reading {
+			logLine("Korg processing confirmation enabled: %s", selectedName(inBox))
+		}
 	} else {
 		logLine("Confirmation disabled: driver delivery only; acceptance cannot be verified.")
 	}
@@ -1151,7 +1207,11 @@ func beginSend(id, inputID uintptr, messages [][]byte, name string, delayMS int,
 	outOffset = 0
 	slowMode = slow
 	outStopping = false
-	logLine("Sending %s: %d messages, %d bytes; pause %d ms.", name, len(messages), total, delayMS)
+	if reading {
+		logLine("Reading the keyboard on MIDI channel %d. Do not play or press its buttons.", readChannel)
+	} else {
+		logLine("Sending %s: %d messages, %d bytes; pause %d ms.", name, len(messages), total, delayMS)
+	}
 	if slowMode {
 		logLine("Slow mode: %d-byte parts. A full bank file takes up to a minute.", slowPartBytes)
 	}
@@ -1163,7 +1223,10 @@ func sendNext() {
 		return
 	}
 	if outIndex == len(outMessages) {
-		if ackMode {
+		if reading {
+			readDone = true
+			logLine("Reading finished. Nothing was changed on the keyboard.")
+		} else if ackMode {
 			logLine("Finished: Korg confirmed processing of %d/%d messages (%d bytes).", confirmedCount, len(outMessages), outBytes)
 		} else {
 			logLine("Finished: %d messages, %d bytes submitted to the MIDI driver. Instrument acceptance UNVERIFIED.", outIndex, outBytes)
@@ -1175,6 +1238,9 @@ func sendNext() {
 	if outOffset == 0 {
 		if ackMode {
 			gate = processingGate{channel: m[2], expected: expectedAck(m)}
+			if reading {
+				gate.expected = dumpItems[outIndex].reply
+			}
 			ackBytes = nil
 		}
 		diag("Begin output message %d/%d %s", outIndex+1, len(outMessages), messageSummary(m))
@@ -1209,7 +1275,11 @@ func sendNext() {
 	setTimer(10, uintptr(10000+len(part)*2))
 	if outOffset == 0 {
 		diag("midiOutLongMsg accepted by API; waiting for MM_MOM_DONE; Korg confirmation enabled=%t", ackMode)
-		logLine("Queued message %d/%d (%d bytes).", outIndex+1, len(outMessages), len(m))
+		if reading {
+			logLine("Reading %s, about %d s...", dumpItems[outIndex].name, dumpItems[outIndex].wireSize()/3125+1)
+		} else {
+			logLine("Queued message %d/%d (%d bytes).", outIndex+1, len(outMessages), len(m))
+		}
 	}
 }
 func onOutput(h, p uintptr) {
@@ -1249,7 +1319,9 @@ func onOutput(h, p uintptr) {
 		if gate.ready() {
 			advanceOutput()
 		} else {
-			logLine("PROCESSING: waiting for Korg confirmation of message %d/%d...", outIndex+1, len(outMessages))
+			if !reading {
+				logLine("PROCESSING: waiting for Korg confirmation of message %d/%d...", outIndex+1, len(outMessages))
+			}
 			ackDeadline = time.Now().Add(15 * time.Second)
 			setTimer(13, 15000)
 		}
@@ -1260,8 +1332,10 @@ func onOutput(h, p uintptr) {
 func advanceOutput() {
 	killTimer(13)
 	if requiresInstrumentReply(ackMode, gate.expected) {
-		confirmedCount++
-		logLine("Korg confirmed message %d/%d (0x%02X).", outIndex+1, len(outMessages), gate.expected)
+		if !reading {
+			confirmedCount++
+			logLine("Korg confirmed message %d/%d (0x%02X).", outIndex+1, len(outMessages), gate.expected)
+		}
 		gate = processingGate{}
 	}
 	outIndex++
@@ -1311,7 +1385,9 @@ func processAckBytes(data []byte) {
 		ackBytes = append(ackBytes, b)
 		if b == 0xf7 {
 			diag("Instrument reply %s", messageSummary(ackBytes))
-			if !outStopping && outSubmitted && gate.accept(ackBytes) {
+			if reading {
+				onReadReply(append([]byte(nil), ackBytes...))
+			} else if !outStopping && outSubmitted && gate.accept(ackBytes) {
 				if gate.failure != 0 {
 					logLine("Korg rejected message %d (0x%02X). Transfer stopped.", outIndex+1, gate.failure)
 					stopOutput()
@@ -1333,7 +1409,11 @@ func stopOutput() {
 	killTimer(10)
 	killTimer(11)
 	killTimer(13)
-	logLine("Transfer stopped or failed. Partial data may already have reached the instrument.")
+	if reading {
+		logLine("Reading stopped. Nothing was changed on the keyboard and no backup was made.")
+	} else {
+		logLine("Transfer stopped or failed. Partial data may already have reached the instrument.")
+	}
 	updateButtons()
 	if outHeader == 0 {
 		// Between two parts of a message: reset ends it, so the instrument does not wait for the rest.
@@ -1380,12 +1460,137 @@ func finishOutput() {
 	gate = processingGate{}
 	if ackMode {
 		if hIn != 0 {
-			stopInput()
+			stopInput() // a finished reading continues when the input is closed
 		} else {
 			ackMode = false
+			updateButtons()
+			endRead()
 		}
 	}
 	updateButtons()
+}
+
+func startBackup() {
+	diag("Back up button pressed")
+	if transferLocked {
+		return
+	}
+	id, ok := selectedPort(outBox, outIDs)
+	inputID, found := selectedPort(inBox, inIDs)
+	if !ok || !found {
+		alert("Select the MIDI output and the MIDI input that are connected to the keyboard.")
+		return
+	}
+	idx, _, _ := send.Call(channelBox, 0x147, 0, 0)
+	ch := int(idx) + 1
+	if ch < 1 || ch > 16 {
+		alert("Select a valid MIDI channel.")
+		return
+	}
+	if captureReady && !confirm("Discard the previous unsaved capture and start a new one?") {
+		return
+	}
+	if !confirm(fmt.Sprintf("Read the whole memory of the keyboard?\n\nOutput: %s\nInput: %s\nMIDI channel: %d (must match the global channel of the keyboard)\n\nThe app asks for programs, combinations, drum kits, Multi and Global settings. Nothing is changed on the keyboard. Sounds that you edited but did not write to memory are not included. This takes about 20 seconds; then you choose what to save.", selectedName(outBox), selectedName(inBox), ch)) {
+		return
+	}
+	capture, captureProblems = nil, ""
+	captureReady, captureBad = false, false
+	beginRead(id, inputID, ch)
+}
+
+// beginRead starts a reading that the user has already confirmed.
+func beginRead(id, inputID uintptr, ch int) {
+	reading, readDone, readChannel, readReplies = true, false, ch, nil
+	beginSend(id, inputID, dumpRequests(ch), "requests", 250, true, false)
+}
+func onReadReply(m []byte) {
+	if outStopping || !outSubmitted || gate.expected == 0 || gate.accepted {
+		return
+	}
+	item := dumpItems[outIndex]
+	match, refused := item.classifyReply(m, readChannel)
+	if refused {
+		readFailed("the keyboard refused the request")
+		return
+	}
+	if !match {
+		return
+	}
+	if e := item.check(m); e != nil {
+		readFailed(fmt.Sprintf("%v; the MIDI cable probably lost data", e))
+		return
+	}
+	readReplies = append(readReplies, m)
+	logLine("%s: complete, %d bytes.", item.name, len(m))
+	acceptRead()
+}
+func acceptRead() {
+	gate.accepted = true
+	if gate.ready() {
+		advanceOutput()
+	}
+}
+
+// readFailed skips parts that other models may not have. Without the sounds there is no backup.
+func readFailed(reason string) {
+	item := dumpItems[outIndex]
+	if item.optional {
+		logLine("WARNING: %s is not included: %s.", item.name, reason)
+		acceptRead()
+		return
+	}
+	logLine("ERROR: %s: %s.", item.name, reason)
+	stopOutput()
+}
+
+// endRead runs when both ports are closed.
+func endRead() {
+	if !reading {
+		return
+	}
+	reading = false
+	if readDone {
+		onReadDone()
+	}
+}
+func reviewBackup() {
+	dump, e := parseDump(readReplies)
+	readReplies = nil
+	if e != nil {
+		logLine("ERROR: %v", e)
+		return
+	}
+	reviewKeyboard, reviewExtras = true, nil
+	if dump.hasMulti() {
+		reviewExtras = append(reviewExtras, "Multi setup")
+	}
+	if dump.hasGlobal() {
+		reviewExtras = append(reviewExtras, "Global settings (MIDI channel, tuning, protection...)")
+	}
+	previewActive = true
+	sounds, action := openReview(dump.legacyLayout(), fmt.Sprintf("Contents of the keyboard  |  MIDI channel %d", readChannel))
+	previewActive = false
+	if action != 1 {
+		logLine("Backup cancelled. Nothing was saved.")
+		return
+	}
+	sel := backupSelection{soundSelection: sounds}
+	extras := reviewExtraResult
+	if dump.hasMulti() {
+		sel.Multi, extras = extras[0], extras[1:]
+	}
+	if dump.hasGlobal() {
+		sel.Global = extras[0]
+	}
+	data, e := buildBackup(dump, sel)
+	if e != nil {
+		logLine("ERROR: %v", e)
+		return
+	}
+	capture, captureReady = data, true
+	logLine("Backup ready: Programs %d | Combinations %d | Drum kits %t | Multi %t | Global %t | %d bytes.", countSounds(sel.Programs), countSounds(sel.Combinations), sel.DrumPair, sel.Multi, sel.Global, len(data))
+	updateButtons()
+	saveCapture()
 }
 func startReceive() {
 	diag("Receive button pressed")
@@ -1558,6 +1763,7 @@ func finishInputIfReady() {
 		ackMode = false
 		ackBytes = nil
 		updateButtons()
+		endRead()
 		return
 	}
 	if !captureBad {
@@ -1611,6 +1817,13 @@ func onTimer(id uintptr) {
 		if ackMode && hOut != 0 && gate.driverDone && !gate.ready() {
 			if left := time.Until(ackDeadline); left > 0 {
 				setTimer(13, uintptr(left/time.Millisecond)+1)
+				return
+			}
+			if reading {
+				if outIndex == 0 {
+					logLine("%s", noReplyHelp)
+				}
+				readFailed("no answer within 15 seconds")
 				return
 			}
 			logLine("No Korg reply 0x%02X for message %d/%d (command 0x%02X) within 15 seconds. Strict mode stopped transfer; remaining messages not sent. To send without waiting, uncheck Require Korg processing confirmation and retry only after checking the instrument state.", gate.expected, outIndex+1, len(outMessages), outMessages[outIndex][4])

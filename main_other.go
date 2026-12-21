@@ -13,7 +13,7 @@ import (
 // JSON command bridge for the native macOS frontend. No network or external services.
 func runCore(args []string) (any, error) {
 	if len(args) < 2 {
-		return nil, fmt.Errorf("usage: inspect PATH | convert PATH CHANNEL SELECTION | split PATH")
+		return nil, fmt.Errorf("usage: inspect PATH | convert PATH CHANNEL SELECTION | split PATH | requests CHANNEL | inspect-backup PATH | build-backup PATH SELECTION")
 	}
 	switch args[0] {
 	case "inspect":
@@ -21,12 +21,44 @@ func runCore(args []string) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		p, c := make([]string, 100), make([]string, 100)
-		for i := 0; i < 100; i++ {
-			p[i] = soundName(raw, banks[2], i)
-			c[i] = soundName(raw, banks[1], i)
-		}
+		p, c := soundNames(raw)
 		return map[string]any{"programs": p, "combinations": c}, nil
+	case "requests":
+		ch, e := strconv.Atoi(args[1])
+		if e != nil || ch < 1 || ch > 16 {
+			return nil, fmt.Errorf("Invalid MIDI channel")
+		}
+		var items []map[string]any
+		for _, d := range dumpItems {
+			items = append(items, map[string]any{"name": d.name, "message": d.message(ch), "reply": d.reply, "bytes": d.wireSize(), "optional": d.optional})
+		}
+		return map[string]any{"items": items, "help": noReplyHelp}, nil
+	case "inspect-backup":
+		k, e := readDump(args[1])
+		if e != nil {
+			return nil, e
+		}
+		p, c := soundNames(k.legacyLayout())
+		return map[string]any{"programs": p, "combinations": c, "multi": k.hasMulti(), "global": k.hasGlobal()}, nil
+	case "build-backup":
+		if len(args) != 3 || len(args[2]) != 203 {
+			return nil, fmt.Errorf("expected 203 selection bits")
+		}
+		var s backupSelection
+		var e error
+		if s.soundSelection, e = parseBits(args[2][:201]); e != nil {
+			return nil, e
+		}
+		s.Multi, s.Global = args[2][201] == '1', args[2][202] == '1'
+		k, e := readDump(args[1])
+		if e != nil {
+			return nil, e
+		}
+		out, e := buildBackup(k, s)
+		if e != nil {
+			return nil, e
+		}
+		return map[string]any{"data": out}, nil
 	case "convert":
 		if len(args) != 4 || len(args[3]) != 201 {
 			return nil, fmt.Errorf("expected channel and 201 selection bits")
@@ -35,19 +67,9 @@ func runCore(args []string) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		var s soundSelection
-		for i, b := range args[3] {
-			if b != '0' && b != '1' {
-				return nil, fmt.Errorf("invalid selection bit")
-			}
-			v := b == '1'
-			if i < 100 {
-				s.Programs[i] = v
-			} else if i < 200 {
-				s.Combinations[i-100] = v
-			} else {
-				s.DrumPair = v
-			}
+		s, e := parseBits(args[3])
+		if e != nil {
+			return nil, e
 		}
 		raw, e := readLegacy(args[1])
 		if e != nil {
@@ -90,6 +112,42 @@ func runCore(args []string) (any, error) {
 	default:
 		return nil, fmt.Errorf("unknown command")
 	}
+}
+func soundNames(raw []byte) (programs, combinations []string) {
+	for i := 0; i < 100; i++ {
+		programs = append(programs, soundName(raw, banks[2], i))
+		combinations = append(combinations, soundName(raw, banks[1], i))
+	}
+	return
+}
+
+// parseBits reads 100 programs, 100 combinations and the drum pair.
+func parseBits(bits string) (s soundSelection, e error) {
+	for i, b := range bits {
+		if b != '0' && b != '1' {
+			return s, fmt.Errorf("invalid selection bit")
+		}
+		v := b == '1'
+		if i < 100 {
+			s.Programs[i] = v
+		} else if i < 200 {
+			s.Combinations[i-100] = v
+		} else {
+			s.DrumPair = v
+		}
+	}
+	return s, nil
+}
+func readDump(path string) (keyboardDump, error) {
+	data, e := os.ReadFile(path)
+	if e != nil {
+		return nil, e
+	}
+	messages, e := splitSysEx(data)
+	if e != nil {
+		return nil, e
+	}
+	return parseDump(messages)
 }
 func main() {
 	result, e := runCore(os.Args[1:])

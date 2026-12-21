@@ -25,22 +25,27 @@ func pumpUntil(t *testing.T, limit time.Duration, done func() bool) {
 	}
 }
 
-// Sends through the real Windows MIDI API, but only to the synthesizer built into Windows.
-// It must never open another port: a connected instrument could be overwritten.
-func TestSendThroughWindowsMIDI(t *testing.T) {
+// These tests send through the real Windows MIDI API, but only to the synthesizer built into Windows.
+// They must never open another port: a connected instrument could be overwritten.
+// Each test is independent, so they can also run at the same time in separate processes.
+func openSynthesizer(t *testing.T) uintptr {
+	t.Helper()
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
 	f, e := os.Create(filepath.Join(t.TempDir(), "session.log"))
 	if e != nil {
 		t.Fatal(e)
 	}
 	diagFile, diagPath, diagStart = f, f.Name(), time.Now()
-	defer func() { f.Close(); diagFile = nil }()
+	t.Cleanup(func() { f.Close(); diagFile = nil })
 	h := createMainWindow()
 	if h == 0 {
 		t.Fatal("no window")
 	}
-	defer u.NewProc("DestroyWindow").Call(h)
+	t.Cleanup(func() {
+		u.NewProc("DestroyWindow").Call(h)
+		u.NewProc("UnregisterClassW").Call(ptr("KorgX5ConverterWindow"), instance)
+	})
 	port, found := uintptr(0), false
 	for i, id := range outIDs {
 		send.Call(outBox, 0x14e, uintptr(i), 0)
@@ -60,15 +65,24 @@ func TestSendThroughWindowsMIDI(t *testing.T) {
 	if e = midiCall("midiOutClose", probe); e != nil {
 		t.Fatal(e)
 	}
-	var messages [][]byte
-	total := 0
+	return port
+}
+
+func idle() bool { return !busy() }
+
+func testMessages() (messages [][]byte, total int) {
 	for _, size := range []int{8, 967, 3000} {
 		m := make([]byte, size)
 		m[0], m[1], m[2], m[3], m[size-1] = 0xf0, 0x7d, 0x30, 0x36, 0xf7 // 7D: non-commercial ID, ignored by the synthesizer
 		messages = append(messages, m)
 		total += size
 	}
-	idle := func() bool { return !busy() }
+	return
+}
+
+func TestSendThroughWindowsMIDI(t *testing.T) {
+	port := openSynthesizer(t)
+	messages, total := testMessages()
 	for _, slow := range []bool{false, true} {
 		start := time.Now()
 		beginSend(port, 0, messages, "test", 10, false, slow)
@@ -82,7 +96,25 @@ func TestSendThroughWindowsMIDI(t *testing.T) {
 		}
 		t.Logf("slow=%t: %d bytes in %s", slow, total, elapsed.Round(time.Millisecond))
 	}
-	// Interruptions in the middle of a message, as when the computer is busy.
+	// Stop in the middle of a message must leave the driver usable.
+	beginSend(port, 0, messages, "test", 10, false, true)
+	pumpUntil(t, 10*time.Second, func() bool { return outIndex == 2 && outOffset > 500 })
+	stopTransfer()
+	pumpUntil(t, 10*time.Second, idle)
+	if transferLocked || outOffset != 0 || outIndex != 2 {
+		t.Fatal("stop", transferLocked, outOffset, outIndex, transferLog.String())
+	}
+	log, _ := os.ReadFile(diagPath)
+	if len(log) > 100_000 {
+		t.Fatal("slow mode log too large", len(log))
+	}
+	t.Logf("log size %d bytes", len(log))
+}
+
+// Interruptions in the middle of a message, as when the computer is busy.
+func TestInterruptedSendThroughWindowsMIDI(t *testing.T) {
+	port := openSynthesizer(t)
+	messages, total := testMessages()
 	for _, gap := range []time.Duration{100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second} {
 		start := time.Now()
 		beginSend(port, 0, messages, "test", 10, false, true)
@@ -96,17 +128,58 @@ func TestSendThroughWindowsMIDI(t *testing.T) {
 		}
 		t.Logf("slow with two interruptions of %s: %d bytes in %s", gap, total, time.Since(start).Round(time.Millisecond))
 	}
-	// Stop in the middle of a message must leave the driver usable.
-	beginSend(port, 0, messages, "test", 10, false, true)
-	pumpUntil(t, 10*time.Second, func() bool { return outIndex == 2 && outOffset > 500 })
-	stopTransfer()
-	pumpUntil(t, 10*time.Second, idle)
-	if transferLocked || outOffset != 0 || outIndex != 2 {
-		t.Fatal("stop", transferLocked, outOffset, outIndex, transferLog.String())
+}
+
+// The requests go to the synthesizer, and a fake keyboard answers in place of the MIDI input.
+func TestReadKeyboardThroughWindowsMIDI(t *testing.T) {
+	port := openSynthesizer(t)
+	replies := fakeKeyboard(t, 4)
+	openReplyInput = func(uintptr) error { return nil }
+	finished := 0
+	onReadDone = func() { finished++ }
+	defer func() { openReplyInput, onReadDone = startAckInput, reviewBackup }()
+	read := func(answer func(item int) []byte) {
+		beginRead(port, 0, 4)
+		answered := -1
+		pumpUntil(t, 60*time.Second, func() bool {
+			if busy() && outSubmitted && outIndex > answered && outIndex < len(dumpItems) && gate.expected == dumpItems[outIndex].reply {
+				answered = outIndex
+				data := answer(outIndex)
+				processAckBytes([]byte{0xfe}) // active sensing before, and inside, a reply
+				for len(data) > 0 {
+					n := min(len(data), 5000)
+					processAckBytes(append(append([]byte(nil), data[:n]...), 0xfe))
+					data = data[n:]
+				}
+			}
+			return !busy()
+		})
 	}
-	log, _ := os.ReadFile(f.Name())
-	if len(log) > 200_000 {
-		t.Fatal("slow mode log too large", len(log))
+	read(func(i int) []byte { return replies[dumpItems[i].request] })
+	dump, e := parseDump(readReplies)
+	if e != nil || finished != 1 || reading || !dump.hasMulti() || !dump.hasGlobal() {
+		t.Fatal("read", e, finished, transferLog.String())
 	}
-	t.Logf("log size %d bytes", len(log))
+	refusal := []byte{0xf0, 0x42, 0x33, 0x36, 0x26, 0xf7}
+	read(func(i int) []byte {
+		if dumpItems[i].optional {
+			return refusal
+		}
+		return replies[dumpItems[i].request]
+	})
+	if dump, e = parseDump(readReplies); e != nil || finished != 2 || dump.hasMulti() || dump.hasGlobal() {
+		t.Fatal("optional parts", e, finished, transferLog.String())
+	}
+	for name, bad := range map[string][]byte{"refused": refusal, "short": append(append([]byte(nil), replies[dumpItems[1].request][:900]...), replies[dumpItems[1].request][1000:]...)} {
+
+		read(func(i int) []byte {
+			if i == 1 {
+				return bad
+			}
+			return replies[dumpItems[i].request]
+		})
+		if finished != 2 || reading || outIndex != 1 || !strings.Contains(transferLog.String(), "ERROR: Combinations") {
+			t.Fatal(name, finished, outIndex, transferLog.String())
+		}
+	}
 }
