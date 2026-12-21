@@ -68,6 +68,11 @@ func convert(raw []byte, channel int, selected [3]bool) ([]byte, error) {
 			}
 		}
 	}
+	return encodeBanks(raw, channel, selected)
+}
+
+// encodeBanks writes full bank messages. Names are not checked: a keyboard may hold names that no editor file would.
+func encodeBanks(raw []byte, channel int, selected [3]bool) ([]byte, error) {
 	out := make([]byte, 0, 35267)
 	for i, s := range banks {
 		if !selected[i] {
@@ -138,13 +143,18 @@ func convertSelection(raw []byte, ch int, sel soundSelection) ([]byte, error) {
 	if _, e := convert(raw, ch, [3]bool{true, true, true}); e != nil {
 		return nil, e
 	}
+	return encodeSelection(raw, ch, sel)
+}
+
+// encodeSelection expects a valid channel and a buffer in the legacy layout.
+func encodeSelection(raw []byte, ch int, sel soundSelection) ([]byte, error) {
 	np, nc := countSounds(sel.Programs), countSounds(sel.Combinations)
 	if !sel.DrumPair && np+nc == 0 {
 		return nil, fmt.Errorf("Select at least one sound or drum bank")
 	}
 	// Preserve the previously validated full-bank byte stream whenever possible.
 	if (np == 0 || np == 100) && (nc == 0 || nc == 100) {
-		return convert(raw, ch, [3]bool{sel.DrumPair, nc == 100, np == 100})
+		return encodeBanks(raw, ch, [3]bool{sel.DrumPair, nc == 100, np == 100})
 	}
 	var out []byte
 	appendMessage := func(code byte, payload ...byte) {
@@ -153,7 +163,7 @@ func convertSelection(raw []byte, ch int, sel soundSelection) ([]byte, error) {
 		out = append(out, 0xf7)
 	}
 	if sel.DrumPair {
-		data, e := convert(raw, ch, [3]bool{true, false, false})
+		data, e := encodeBanks(raw, ch, [3]bool{true, false, false})
 		if e != nil {
 			return nil, e
 		}
@@ -172,7 +182,7 @@ func convertSelection(raw []byte, ch int, sel soundSelection) ([]byte, error) {
 		if n == 100 {
 			var mask [3]bool
 			mask[b.idx] = true
-			data, e := convert(raw, ch, mask)
+			data, e := encodeBanks(raw, ch, mask)
 			if e != nil {
 				return nil, e
 			}
