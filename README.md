@@ -37,7 +37,7 @@ Reading uses only the dump requests documented in the Korg X5D manual and never 
 
 With only one cable, or for other data, use **Start receiving** and start the data dump on the keyboard.
 
-Reading is tested with a simulated keyboard, not yet with a real one.
+Reading was tested on Windows with a real Korg X5D. On macOS it is tested with a virtual keyboard only. Sending a backup back to the keyboard has not been tested yet.
 
 ## Cheap USB MIDI cables
 
@@ -117,7 +117,7 @@ Both platforms expose an Open log folder button. Logs stay local and may contain
 
 ## Known limitations
 
-Keyboard backup, slow mode and the size check were not yet tested with a real instrument. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require testing on a real Mac and instrument. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
+Slow mode, restoring a backup, and keyboard backup on macOS were not yet tested with a real instrument. Mac preview UI, native CoreMIDI send/receive and drag-and-drop require testing on a real Mac and instrument. Stopping a Mac send prevents further messages after the currently submitted SysEx finishes. The Mac capture cannot establish that an entire instrument bank was transmitted merely from valid message boundaries. Mac native file chooser opens the last export folder but does not preselect the file. No proprietary sound banks or original Korg documentation are included.
 
 ## License
 
