@@ -27,6 +27,19 @@ The apps are not signed with a paid certificate yet, so the system shows a warni
 
 Back up your keyboard before you send anything to it.
 
+## If the app does not start
+
+**macOS**
+
+- **"can't be opened" with the code -47:** macOS thinks the app is still in use, for example by an older copy or by an unfinished extraction. Quit every copy of the app (Command-Q), delete the extra copies from **Downloads** (names that end in -2, -3 and so on), move the app to **Applications** and open it from there. If the message stays, restart the Mac and try again.
+- **"damaged and can't be opened", or nothing happens:** the app was probably broken while it was extracted. Download the ZIP again and open it on the Mac with a double-click. Other unzip programs, and extracting on Windows, can break it.
+
+**Windows**
+
+- **"Smart App Control blocked an app":** this Windows 11 feature has no **Run anyway** option for apps without a paid signature. It can only be turned off for all apps, in **Windows Security > App & browser control > Smart App Control settings**. Decide for yourself if you want that; on some Windows versions it is hard to turn back on.
+- **The antivirus deletes or blocks the app:** virus scanners sometimes report programs written in Go by mistake. Download only from this page and compare the SHA-256 checksum in the release notes, for example with `Get-FileHash Korg-X5-Studio-Windows.zip` in PowerShell. If it matches, report the false alarm to the maker of the antivirus.
+- **"The specified device is already in use":** Windows lets only one program at a time use a MIDI interface. Close other music programs, and browser tabs that use MIDI, then choose **Refresh**.
+
 ## Back up your keyboard
 
 1. Connect both MIDI cables: keyboard OUT to interface IN, and keyboard IN to interface OUT.
